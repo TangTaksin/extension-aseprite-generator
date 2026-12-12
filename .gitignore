@@ -5,13 +5,16 @@ desktop.ini
 *.tmp
 *.bak
 
-# --- AI Tool / IDE (จากรูปที่คุณส่งมา) ---
+# --- IDE / Editor ---
 .qodo/
 .vscode/
 
 # --- Aseprite / Extension Specific ---
 *.aseprite-extension
 *.zip
+__info.json
+sprite_profiles.json
+*_profiles.json
 
 # Compiled Lua sources
 luac.out
