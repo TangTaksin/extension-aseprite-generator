@@ -1,75 +1,62 @@
 -- Base64 encoding/decoding for Lua
--- Optimized for Aseprite with O(1) Lookup Table (10x Faster)
+-- Optimized for Aseprite with O(N) table buffers and byte-code lookup tables
 local base64 = {}
 
--- Base64 characters
 local b64chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
--- ==========================================
--- [🔥 OPTIMIZATION] สร้าง Lookup Table 
--- ==========================================
--- จดจำค่า Index ไว้ล่วงหน้า ทำให้ดึงค่าได้ทันทีโดยไม่ต้องใช้ string.find()
-local b64_inverse = {}
+-- Precompute character & byte lookup tables for O(1) encode/decode
+local b64_char_table = {}
+local b64_byte_inverse = {}
 for i = 1, #b64chars do
-    b64_inverse[b64chars:sub(i, i)] = i - 1
+    local ch = b64chars:sub(i, i)
+    b64_char_table[i - 1] = ch
+    b64_byte_inverse[string.byte(ch)] = i - 1
 end
 
--- Base64 encode (โค้ดเดิมที่เขียนไว้ดีอยู่แล้ว)
+-- Base64 encode (O(N) via table buffer)
 function base64.encode(data)
-    if not data then
+    if not data or data == "" then
         return ""
     end
 
-    local result = ""
-    local bytes = {}
-
-    -- Convert string to bytes if needed
-    if type(data) == "string" then
-        for i = 1, #data do
-            bytes[i] = string.byte(data, i)
-        end
-    else
-        bytes = data
+    local is_str = type(data) == "string"
+    local len = #data
+    if len == 0 then
+        return ""
     end
 
-    local len = #bytes
+    local out = {}
+    local k = 1
     local i = 1
 
     while i <= len do
-        local b1 = bytes[i] or 0
-        local b2 = bytes[i + 1] or 0
-        local b3 = bytes[i + 2] or 0
-
-        local bitmap = (b1 << 16) + (b2 << 8) + b3
-
-        result = result .. string.sub(b64chars, ((bitmap >> 18) & 63) + 1, ((bitmap >> 18) & 63) + 1)
-        result = result .. string.sub(b64chars, ((bitmap >> 12) & 63) + 1, ((bitmap >> 12) & 63) + 1)
-
-        if i + 1 <= len then
-            result = result .. string.sub(b64chars, ((bitmap >> 6) & 63) + 1, ((bitmap >> 6) & 63) + 1)
+        local b1, b2, b3
+        if is_str then
+            b1, b2, b3 = string.byte(data, i, i + 2)
         else
-            result = result .. "="
+            b1, b2, b3 = data[i], data[i + 1], data[i + 2]
         end
 
-        if i + 2 <= len then
-            result = result .. string.sub(b64chars, (bitmap & 63) + 1, (bitmap & 63) + 1)
-        else
-            result = result .. "="
-        end
+        local bitmap = ((b1 or 0) << 16) + ((b2 or 0) << 8) + (b3 or 0)
 
+        out[k] = b64_char_table[(bitmap >> 18) & 63]
+        out[k + 1] = b64_char_table[(bitmap >> 12) & 63]
+        out[k + 2] = (i + 1 <= len) and b64_char_table[(bitmap >> 6) & 63] or "="
+        out[k + 3] = (i + 2 <= len) and b64_char_table[bitmap & 63] or "="
+
+        k = k + 4
         i = i + 3
     end
 
-    return result
+    return table.concat(out)
 end
 
--- Base64 decode (🔥 Optimized Version)
+-- Base64 decode (uses Aseprite C++ native decoder when available, O(N) Lua fallback)
 function base64.decode(data)
-    if not data then
+    if not data or data == "" then
         return ""
     end
 
-    -- [🌟 แนะนำ] พยายามใช้ฟังก์ชัน C++ ของ Aseprite ก่อน (เร็วกว่า Lua มหาศาล)
     if app and app.base64Decode then
         local success, result = pcall(app.base64Decode, data)
         if success and result then
@@ -77,10 +64,8 @@ function base64.decode(data)
         end
     end
 
-    -- Remove any whitespace and padding
-    data = data:gsub("[ \t\r\n]", "")
+    data = data:gsub("[ \t\r\n]+", "")
     local padding = 0
-
     if data:sub(-2) == "==" then
         padding = 2
         data = data:sub(1, -3)
@@ -89,49 +74,35 @@ function base64.decode(data)
         data = data:sub(1, -2)
     end
 
-    local result = {}
+    local out = {}
+    local k = 1
     local len = #data
     local i = 1
 
     while i <= len do
-        local c1 = data:sub(i, i)
-        local c2 = data:sub(i + 1, i + 1)
-        local c3 = data:sub(i + 2, i + 2)
-        local c4 = data:sub(i + 3, i + 3)
-
-        -- 🔥 ดึงค่าจากตาราง Lookup โดยตรง (ถ้าไม่มีให้เป็น 0)
-        local n1 = b64_inverse[c1] or 0
-        local n2 = b64_inverse[c2] or 0
-        local n3 = c3 ~= "" and (b64_inverse[c3] or 0) or 0
-        local n4 = c4 ~= "" and (b64_inverse[c4] or 0) or 0
+        local c1, c2, c3, c4 = string.byte(data, i, i + 3)
+        local n1 = c1 and (b64_byte_inverse[c1] or 0) or 0
+        local n2 = c2 and (b64_byte_inverse[c2] or 0) or 0
+        local n3 = c3 and (b64_byte_inverse[c3] or 0) or 0
+        local n4 = c4 and (b64_byte_inverse[c4] or 0) or 0
 
         local bitmap = (n1 << 18) + (n2 << 12) + (n3 << 6) + n4
 
-        table.insert(result, string.char((bitmap >> 16) & 255))
+        out[k] = string.char((bitmap >> 16) & 255)
+        k = k + 1
         if i + 2 <= len or padding < 2 then
-            table.insert(result, string.char((bitmap >> 8) & 255))
+            out[k] = string.char((bitmap >> 8) & 255)
+            k = k + 1
         end
         if i + 3 <= len or padding < 1 then
-            table.insert(result, string.char(bitmap & 255))
+            out[k] = string.char(bitmap & 255)
+            k = k + 1
         end
 
         i = i + 4
     end
 
-    return table.concat(result)
-end
-
--- Convenience function to encode image bytes
-function base64.encode_image(image)
-    if not image or not image.bytes then
-        return ""
-    end
-    return base64.encode(image.bytes)
-end
-
--- Convenience function to decode to image bytes
-function base64.decode_to_bytes(b64_string)
-    return base64.decode(b64_string)
+    return table.concat(out)
 end
 
 return base64
