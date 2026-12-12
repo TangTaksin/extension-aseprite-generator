@@ -30,9 +30,11 @@ end
 local current_settings = settings_store.current_settings
 local plugin_config = api_service.config
 
+local LOADING_BAR_CYCLE = 36
+
 local current_dialog = nil
 local timers = {}
-local loading_dots = 0
+local loading_state = { phase = 0, started_at = 0 }
 
 -- =====================================
 -- Preset Data
@@ -82,6 +84,47 @@ local function set_status_bar(msg)
     app.refresh()
 end
 
+local function has_canvas_api(dlg)
+    return app.apiVersion ~= nil and app.apiVersion >= 22 and dlg and dlg.canvas ~= nil
+end
+
+local function loading_bar_ratio(phase)
+    local half = LOADING_BAR_CYCLE / 2
+    local step = phase % LOADING_BAR_CYCLE
+    local t = (step <= half) and (step / half) or ((LOADING_BAR_CYCLE - step) / half)
+    return t * t * (3 - 2 * t)
+end
+
+local function paint_loading_bar(ev)
+    local gc = ev.context
+    local w, h = gc.width, gc.height
+    if w <= 0 or h <= 0 then return end
+
+    gc.color = Color{ r = 48, g = 50, b = 58, a = 255 }
+    gc:fillRect(Rectangle(0, 0, w, h))
+
+    local bar_w = math.min(w, math.max(12, math.floor(w * 0.25)))
+    local bar_x = math.floor(loading_bar_ratio(loading_state.phase) * math.max(0, w - bar_w))
+    gc.color = Color{ r = 136, g = 166, b = 196, a = 255 }
+    gc:fillRect(Rectangle(bar_x, 0, bar_w, h))
+end
+
+local function render_loading_bar(dlg)
+    if has_canvas_api(dlg) then
+        if dlg.repaint then
+            pcall(function() dlg:repaint() end)
+        end
+        return
+    end
+
+    local slots, bar_len = 14, 4
+    local offset = math.floor(loading_bar_ratio(loading_state.phase) * (slots - bar_len) + 0.5)
+    dlg:modify{
+        id = "loading_bar",
+        text = string.rep("-", offset) .. string.rep("=", bar_len) .. string.rep("-", slots - bar_len - offset)
+    }
+end
+
 local function stop_timer(name)
     local t = timers[name]
     if t then
@@ -122,8 +165,10 @@ end
 
 local function reset_generation_ui(dlg, status_text)
     stop_timer("loading")
+    loading_state.phase = 0
     if not dlg or current_dialog ~= dlg then return end
-    dlg:modify{ id = "generate", enabled = true, text = "Generate Image" }
+    dlg:modify{ id = "loading_bar", visible = false }
+    dlg:modify{ id = "generate", enabled = true }
     dlg:modify{ id = "cancel_btn", visible = false, enabled = false }
     if status_text then
         dlg:modify{ id = "server_status_label", text = "Status: " .. status_text }
@@ -133,47 +178,59 @@ end
 -- =====================================
 -- Dialog Status Updater
 -- =====================================
+local function tick_loading(dlg)
+    if current_dialog ~= dlg or not api_service.is_generating then
+        stop_timer("loading")
+        return
+    end
+    if api_service.request_start_time
+        and (os.time() - api_service.request_start_time) > plugin_config.request_timeout
+    then
+        api_service.cancel_generation()
+        reset_generation_ui(dlg, "Timeout")
+        app.alert("Request timed out. Please try again.")
+        set_status_bar("Timeout")
+        return
+    end
+
+    loading_state.phase = loading_state.phase + 1
+    local elapsed = math.max(0, os.clock() - loading_state.started_at)
+    local dots = string.rep(".", math.floor(loading_state.phase / 4) % 4)
+    dlg:modify{ id = "server_status_label", text = "Status: Generating" .. dots }
+    dlg:modify{ id = "generation_time_label", text = string.format("Time: %.1fs", elapsed) }
+    render_loading_bar(dlg)
+end
+
+local function start_loading_timer(dlg)
+    if timers.loading then return end
+    loading_state.phase = 0
+    loading_state.started_at = os.clock()
+    dlg:modify{ id = "server_status_label", text = "Status: Generating" }
+    dlg:modify{ id = "generation_time_label", text = "Time: 0.0s" }
+    render_loading_bar(dlg)
+
+    local t
+    t = Timer { interval = 0.08, ontick = function() tick_loading(dlg) end }
+    timers.loading = t
+    t:start()
+end
+
 local function update_dialog_status(dlg)
     if not dlg or current_dialog ~= dlg then return end
 
     if api_service.is_generating then
         dlg:modify{ id = "generate", enabled = false }
         dlg:modify{ id = "cancel_btn", visible = true, enabled = true }
-
-        if not timers.loading then
-            local loading_timer
-            loading_timer = Timer {
-                interval = 0.25,
-                ontick = function()
-                    if current_dialog ~= dlg or not api_service.is_generating then
-                        stop_timer("loading")
-                        return
-                    end
-                    if api_service.request_start_time
-                        and (os.time() - api_service.request_start_time) > plugin_config.request_timeout
-                    then
-                        api_service.cancel_generation()
-                        reset_generation_ui(dlg, "Timeout")
-                        app.alert("Request timed out. Please try again.")
-                        set_status_bar("Timeout")
-                        return
-                    end
-                    loading_dots = (loading_dots + 1) % 4
-                    dlg:modify{ id = "server_status_label", text = "Status: Generating" .. string.rep(".", loading_dots) }
-                end
-            }
-            timers.loading = loading_timer
-            loading_timer:start()
-        end
-    else
-        reset_generation_ui(dlg, api_service.server_status)
-
-        if api_service.last_generation_time > 0 then
-            dlg:modify{ id = "generation_time_label", text = "Time: " .. format_time(api_service.last_generation_time) }
-        else
-            dlg:modify{ id = "generation_time_label", text = "Time: --" }
-        end
+        dlg:modify{ id = "loading_bar", visible = true }
+        start_loading_timer(dlg)
+        return
     end
+
+    reset_generation_ui(dlg, api_service.server_status)
+    local time_text = api_service.last_generation_time > 0
+        and ("Time: " .. format_time(api_service.last_generation_time))
+        or "Time: --"
+    dlg:modify{ id = "generation_time_label", text = time_text }
 end
 
 -- =====================================
@@ -336,7 +393,6 @@ local function handle_generate(dlg)
     end
 
     set_status_bar("Generating...")
-    update_dialog_status(dlg)
     api_service.generate_image(current_settings, function(res, err)
         update_dialog_status(dlg)
         if err then
@@ -363,6 +419,7 @@ local function handle_generate(dlg)
             set_status_bar("Failed")
         end
     end)
+    update_dialog_status(dlg)
 end
 
 local function handle_cancel(dlg)
@@ -376,6 +433,18 @@ end
 
 local function build_action_section(dlg)
     dlg:separator{}
+    if has_canvas_api(dlg) then
+        dlg:canvas{
+            id = "loading_bar",
+            width = 180,
+            height = 4,
+            visible = false,
+            onpaint = paint_loading_bar
+        }
+    else
+        dlg:label{ id = "loading_bar", text = "", visible = false }
+    end
+    dlg:newrow()
     dlg:button{
         id = "generate",
         text = "Generate Image",
