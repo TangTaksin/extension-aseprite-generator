@@ -1,15 +1,15 @@
-# Local AI Generator — Aseprite Extension
+# Aseprite Sprite Generator — Aseprite Extension
 
-A pixel art generation extension for [Aseprite](https://www.aseprite.org/) that connects directly to a local [Stable Diffusion](https://github.com/TangTaksin/Local-Aseprite-AI-Generator) server. Generate game sprites from text prompts without sending any data to the cloud.
+A pixel art sprite generation extension for [Aseprite](https://www.aseprite.org/) that connects directly to a local Stable Diffusion Python server. Generate game sprites from text prompts without sending any data to the cloud.
 
-**Version:** 1.0.4 | **Part of:** [Aseprite AI Generator (AAG)](https://github.com/TangTaksin/Local-Aseprite-AI-Generator)
+**Version:** 1.0.5 | **Part of:** Aseprite Sprite Generator
 
 ---
 
 ## Requirements
 
 - Aseprite v1.2.10 or newer
-- [AAG Python Server](https://github.com/TangTaksin/Local-Aseprite-AI-Generator) running locally on `http://127.0.0.1:5000`
+- **Aseprite Sprite Generator Python Server** running locally on `http://127.0.0.1:5000`
 
 ---
 
@@ -23,7 +23,7 @@ A pixel art generation extension for [Aseprite](https://www.aseprite.org/) that 
 ### 🖼️ Canvas Output
 - **Sprite Size** — choose output resolution: Tiny (32×32), Small (64×64), Medium (128×128), Large (256×256)
 - **Color Depth** — set number of colors for pixel art quantization
-- **Remove Background** — toggle AI-powered background removal via BiRefNet
+- **Remove Background** — toggle automatic background removal via BiRefNet
 
 ### 🎲 Seed
 - **Seed Value** — enter a specific seed or `-1` for random
@@ -41,14 +41,16 @@ A pixel art generation extension for [Aseprite](https://www.aseprite.org/) that 
 ### 🔬 Advanced Settings (Sub-dialog)
 - **CFG Scale** — control how strictly the model follows the prompt
 - **Steps** — inference steps slider (1–100)
-- **Floyd-Steinberg Dithering** — optional dithering on quantization
+- **BG Remove Threshold** — control background segmentation strictness (0.10–0.90)
+- **Enable Pixel Snapping** — align generated pixel art to grid cells
+- **Pixel Size Override** — manual pixel cell size (`0` for auto-detect)
 - **Canvas Target** — output to New Frame or New Layer
 
 ### 📋 Profiles (Sub-dialog)
 - **Load Profile** — load a saved settings preset
 - **Save Current As...** — save current settings as a named profile
 - **Delete Selected** — delete a profile (Default profile is protected)
-- Built-in presets: 10 chibi character presets included in `ai_profiles.json`
+- **Saved Presets** — stored in `sprite_profiles.json` inside the installed extension folder
 
 ### 📡 Server Status
 - **Status label** — real-time server state (Connecting / Ready / Generating... / Timeout / Error)
@@ -57,7 +59,7 @@ A pixel art generation extension for [Aseprite](https://www.aseprite.org/) that 
 - **Cancel** — cancel an in-progress generation request (with automatic timeout)
 
 ### 📁 Aseprite Integration
-- Auto-places generated image into a **New Frame** or **New Layer**
+- Auto-places generated sprites into a **New Frame** or **New Layer**
 - Auto-creates a new sprite canvas if none is open
 - All canvas operations support **Undo** via `app.transaction`
 
@@ -66,17 +68,18 @@ A pixel art generation extension for [Aseprite](https://www.aseprite.org/) that 
 ## File Structure
 
 ```
-extension-aseprite-generator/
-├── package.json           # Extension manifest (version, entry point)
-├── main.lua               # Registers the menu command (File > Local AI Generator)
-├── local-ui-main.lua      # Main dialog UI and canvas rendering logic
-├── ai_profiles.json       # Saved generation profiles / presets
+aseprite-sprite-generator/
+├── package.json             # Extension manifest (version, entry point)
+├── main.lua                 # Registers the menu command (File > Aseprite Sprite Generator)
+├── local-ui-main.lua        # Main dialog UI and status management
 └── libs/
-    ├── api-service.lua    # HTTP request handler to Python server
-    ├── http-client.lua    # Low-level HTTP client
-    ├── json.lua           # JSON encoder / decoder
-    ├── base64.lua         # Base64 decoder for image data
-    └── settings-store.lua # Save / load user settings to disk
+    ├── api-service.lua      # HTTP request handler and bootstrap client
+    ├── canvas-renderer.lua  # Atomic canvas layer/frame cel rendering
+    ├── subdialogs.lua       # Modular settings sub-dialogs (Advanced, Model, Profiles)
+    ├── http-client.lua      # Non-blocking async curl HTTP client
+    ├── json.lua             # JSON encoder / decoder
+    ├── base64.lua           # Base64 encoder / decoder for image data
+    └── settings-store.lua   # Profile normalization, save / load (sprite_profiles.json)
 ```
 
 ---
