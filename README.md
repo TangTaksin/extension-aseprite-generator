@@ -9,7 +9,23 @@ A pixel art sprite generation extension for [Aseprite](https://www.aseprite.org/
 ## Requirements
 
 - Aseprite v1.2.10 or newer
-- **Aseprite Sprite Generator Python Server** running locally on `http://127.0.0.1:5000`
+- **Aseprite Sprite Generator Python Server** running locally on `http://127.0.0.1:5000` (backend repo: `Aseprite-Sprite-Generator`, start it with `Start Server.bat`)
+
+---
+
+## Installation
+
+1. Start the backend server and wait for **Server ready!**.
+2. Install the extension, either way:
+   - Double-click the packed `AsepriteSpriteGenerator.aseprite-extension` (built by `Pack Extension.bat` in the backend repo) and click **Install**.
+   - Or in Aseprite: **Edit > Preferences > Extensions > Add Extension** and select the `.aseprite-extension` file.
+3. Restart Aseprite.
+
+## Usage
+
+1. Open **File > Aseprite Sprite Generator**.
+2. Check that the status shows **Ready** (use **Refresh Status** otherwise).
+3. Enter a prompt, pick size/colors, then click **Generate**. The result is placed in a new frame or layer.
 
 ---
 
@@ -87,3 +103,7 @@ aseprite-sprite-generator/
 ## Changelog
 
 See [CHANGELOG.md](./CHANGELOG.md)
+
+## License
+
+MIT. See [LICENSE](./LICENSE).
