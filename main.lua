@@ -1,29 +1,28 @@
--- Extension wrapper for Local AI Generator
--- This just adds the button and loads the existing working script
+-- main.lua
+-- Extension entry point for Aseprite Sprite Generator
+-- Registers the "Aseprite Sprite Generator" command under File > Scripts
 
 local script_path = debug.getinfo(1, "S").source:sub(2)
 local script_dir = script_path:match("(.*)[/\\]")
 
--- Function to run the existing working script
-local function run_ai_generator()
-    -- Load and run the existing local-ui-main.lua script
+-- Load and display the main Sprite Generator dialog
+local function run_sprite_generator()
     local success, result = pcall(dofile, script_dir .. "/local-ui-main.lua")
     if not success then
-        app.alert("Error loading AI Generator: " .. tostring(result))
+        app.alert("Error loading Aseprite Sprite Generator: " .. tostring(result))
     end
 end
 
--- Extension initialization - adds the button
+-- Register menu command on extension load
 function init(plugin)
     plugin:newCommand{
-        id = "LocalAIGenerator",
-        title = "Local AI Generator",
+        id = "AsepriteSpriteGenerator",
+        title = "Aseprite Sprite Generator",
         group = "file_scripts",
-        onclick = run_ai_generator
+        onclick = run_sprite_generator
     }
 end
 
--- Extension cleanup
+-- Extension cleanup hook
 function exit(plugin)
-    -- Nothing to clean up
 end
