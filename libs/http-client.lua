@@ -1,8 +1,3 @@
--- http-client.lua
--- Async HTTP client using background curl + Timer polling
--- Non-blocking: Aseprite UI stays responsive during all requests
--- Supports active task handles with cancellation capabilities
-
 local script_path = debug.getinfo(1, "S").source:sub(2)
 local script_dir = script_path:match("(.*)[/\\]")
 
@@ -14,9 +9,6 @@ end
 
 local http_client = {}
 
--- =====================================
--- Temp File & Shell Helpers
--- =====================================
 local PATH_SEP = package.config:sub(1, 1)
 local raw_temp_dir = os.getenv("TEMP") or os.getenv("TMP") or os.getenv("USERPROFILE") or "."
 local TEMP_PREFIX = (raw_temp_dir:sub(-1) == PATH_SEP) and raw_temp_dir or (raw_temp_dir .. PATH_SEP)
@@ -68,7 +60,6 @@ local function launch_bat_async(bat_file, bat_content)
         return false, nil
     end
 
-    -- Launch via WScript.Shell.Run(..., 0, False) so child process is hidden & fully detached from parent pipes
     local vbs_file = bat_file .. ".vbs"
     local escaped_bat = bat_file:gsub('"', '""')
     local vbs_content = string.format(
@@ -86,10 +77,6 @@ local function launch_bat_async(bat_file, bat_content)
     os.execute('start "" /b cmd /c call "' .. bat_file .. '"')
     return true, nil
 end
-
--- =====================================
--- Async Curl Execution with Handle
--- =====================================
 
 local function exec_curl_async(curl_cmd, output_file, callback, extra_cleanup, poll_interval, max_wait)
     poll_interval = poll_interval or 0.5
@@ -131,14 +118,8 @@ local function exec_curl_async(curl_cmd, output_file, callback, extra_cleanup, p
     function handle:cancel()
         if self.cancelled or self.completed then return end
         self.cancelled = true
-        if self.timer then
-            self.timer:stop()
-            self.timer = nil
-        end
-        cleanup()
     end
 
-    -- Write a batch script: run curl, then create a sentinel file
     local bat_content = string.format(
         '@%s\r\n@echo.>"%s"\r\n',
         curl_cmd, done_file
@@ -151,7 +132,6 @@ local function exec_curl_async(curl_cmd, output_file, callback, extra_cleanup, p
         return handle
     end
 
-    -- Poll for sentinel file (stop timer during each tick to prevent re-entrancy on modal Security prompts)
     local poll_start = os.time()
     local poll_timer
     poll_timer = Timer {
@@ -159,12 +139,6 @@ local function exec_curl_async(curl_cmd, output_file, callback, extra_cleanup, p
         ontick = function()
             poll_timer:stop()
 
-            if handle.cancelled then
-                cleanup()
-                return
-            end
-
-            -- Safety timeout: give up if curl never finishes
             if (os.time() - poll_start) > max_wait then
                 finish(nil, "Request timed out")
                 return
@@ -176,15 +150,11 @@ local function exec_curl_async(curl_cmd, output_file, callback, extra_cleanup, p
                 return
             end
 
-            -- Sentinel not yet created — resume polling
             if not is_done then
-                if not handle.cancelled then
-                    poll_timer:start()
-                end
+                poll_timer:start()
                 return
             end
 
-            -- Curl finished — read result before finish() removes temp files
             local read_ok, content = pcall(read_file, output_file)
             if not read_ok then
                 finish(nil, "File read access denied")
@@ -209,13 +179,17 @@ local function exec_curl_async(curl_cmd, output_file, callback, extra_cleanup, p
     return handle
 end
 
--- =====================================
--- Public API
--- =====================================
+function http_client.launch_server(bat_path)
+    local folder = type(bat_path) == "string" and bat_path:match("^(.+)[/\\]Start Server%.bat$")
+    if not folder or folder:find('["%%\r\n]') or not file_exists(bat_path) then
+        return false
+    end
+    return os.execute('start "" /D "' .. folder .. '" cmd /c ".\\Start Server.bat"') and true or false
+end
+
 local CURL_BASE = "curl.exe -s -k"
 local CURL_JSON_POST = '-X POST -H "Content-Type: application/json"'
 
--- HTTP GET (async, non-blocking)
 function http_client.get(url, callback)
     local temp_file = create_temp_filename()
     local curl_cmd = string.format(
@@ -225,7 +199,6 @@ function http_client.get(url, callback)
     return exec_curl_async(curl_cmd, temp_file, callback, nil, 0.1, 10)
 end
 
--- HTTP POST (async, non-blocking) with cancelable handle
 function http_client.post(url, data, callback)
     local temp_file = create_temp_filename()
     local json_data = json.encode(data or {})
@@ -240,10 +213,9 @@ function http_client.post(url, data, callback)
         '%s --connect-timeout 10 --max-time 600 %s -d @"%s" "%s" > "%s" 2>nul',
         CURL_BASE, CURL_JSON_POST, data_file, url, temp_file
     )
-    return exec_curl_async(curl_cmd, temp_file, callback, {data_file}, 0.5, 660)
+    return exec_curl_async(curl_cmd, temp_file, callback, {data_file}, 0.1, 660)
 end
 
--- Fire-and-forget POST via self-cleaning batch script (safe with %TEMP% spaces)
 function http_client.fire_and_forget_post(url, data)
     local json_data = json.encode(data or {})
     local data_file = create_temp_filename()

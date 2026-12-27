@@ -1,317 +1,191 @@
--- Simple JSON library for Lua
--- Optimized O(N) string scanning, fast whitespace/number parsing, and UTF-8 \uXXXX decoding
-
 local json = {}
 
-local escape_map = {
-    ["\\"] = "\\\\",
-    ['"'] = '\\"',
-    ["\n"] = "\\n",
-    ["\r"] = "\\r",
-    ["\t"] = "\\t",
-    ["\b"] = "\\b",
-    ["\f"] = "\\f"
+local MAX_DEPTH = 200
+
+local SHORT_ESCAPES = {
+    ['"'] = [[\"]], ["\\"] = [[\\]],
+    ["\b"] = [[\b]], ["\f"] = [[\f]], ["\n"] = [[\n]], ["\r"] = [[\r]], ["\t"] = [[\t]]
 }
 
-local unescape_map = {
-    ['"'] = '"',
-    ["\\"] = "\\",
-    ["/"] = "/",
-    b = "\b",
-    f = "\f",
-    n = "\n",
-    r = "\r",
-    t = "\t"
-}
-
--- Helper function to escape strings in a single pass
-local function escape_string(str)
-    return (string.gsub(str, '[\\"\n\r\t\b\f]', escape_map))
+local function quote(text)
+    return '"' .. text:gsub('[%c"\\]', function(char)
+        return SHORT_ESCAPES[char] or string.format([[\u%04x]], char:byte())
+    end) .. '"'
 end
 
--- Convert Unicode codepoint to UTF-8 string
-local function codepoint_to_utf8(cp)
-    if utf8 and utf8.char then
-        return utf8.char(cp)
+local function number_to_json(number)
+    if number ~= number or number == math.huge or number == -math.huge then
+        error("JSON cannot store " .. tostring(number), 0)
     end
-    if cp < 0x80 then
-        return string.char(cp)
-    elseif cp < 0x800 then
-        return string.char(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F))
-    elseif cp < 0x10000 then
-        return string.char(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F))
-    else
-        return string.char(
-            0xF0 | (cp >> 18),
-            0x80 | ((cp >> 12) & 0x3F),
-            0x80 | ((cp >> 6) & 0x3F),
-            0x80 | (cp & 0x3F)
-        )
+    if math.type(number) == "integer" then
+        return tostring(number)
     end
+    local short = string.format("%.14g", number)
+    return tonumber(short) == number and short or string.format("%.17g", number)
 end
 
--- Helper function to encode value
-local function encode_value(value)
-    local value_type = type(value)
+local to_json
 
-    if value_type == "nil" then
-        return "null"
-    elseif value_type == "boolean" then
-        return value and "true" or "false"
-    elseif value_type == "number" then
-        return tostring(value)
-    elseif value_type == "string" then
-        return '"' .. escape_string(value) .. '"'
-    elseif value_type == "table" then
-        local is_array = true
-        local max_index = 0
-        local count = 0
-
-        for k, _ in pairs(value) do
-            count = count + 1
-            if type(k) == "number" and k > 0 and k == math.floor(k) then
-                if k > max_index then
-                    max_index = k
-                end
-            else
-                is_array = false
-                break
-            end
-        end
-
-        if is_array and count == max_index then
-            local parts = {}
-            for i = 1, max_index do
-                parts[i] = encode_value(value[i])
-            end
-            return "[" .. table.concat(parts, ",") .. "]"
-        else
-            local parts = {}
-            local idx = 1
-            for k, v in pairs(value) do
-                local key = type(k) == "string" and k or tostring(k)
-                parts[idx] = '"' .. escape_string(key) .. '":' .. encode_value(v)
-                idx = idx + 1
-            end
-            return "{" .. table.concat(parts, ",") .. "}"
-        end
-    else
-        error("Cannot encode value of type " .. value_type)
+local function table_to_json(tbl, depth)
+    if depth > MAX_DEPTH then
+        error("JSON data is nested too deeply", 0)
     end
+    local out, key_count = {}, 0
+    for _ in pairs(tbl) do
+        key_count = key_count + 1
+    end
+    if key_count == #tbl then
+        for i = 1, key_count do
+            out[i] = to_json(tbl[i], depth)
+        end
+        return "[" .. table.concat(out, ",") .. "]"
+    end
+    for key, value in pairs(tbl) do
+        out[#out + 1] = quote(tostring(key)) .. ":" .. to_json(value, depth)
+    end
+    return "{" .. table.concat(out, ",") .. "}"
+end
+
+function to_json(value, depth)
+    local kind = type(value)
+    if kind == "string" then return quote(value) end
+    if kind == "number" then return number_to_json(value) end
+    if kind == "table" then return table_to_json(value, depth + 1) end
+    if kind == "boolean" or kind == "nil" then return value == nil and "null" or tostring(value) end
+    error("JSON cannot store a " .. kind, 0)
 end
 
 function json.encode(value)
-    return encode_value(value)
+    return to_json(value, 0)
 end
 
--- Skip whitespace using single C-level pattern search
-local function skip_whitespace(str, pos)
-    local next_pos = string.find(str, "[^ \t\n\r]", pos)
-    return next_pos or (#str + 1)
+local ESCAPED = { b = "\b", f = "\f", n = "\n", r = "\r", t = "\t", ['"'] = '"', ["\\"] = "\\", ["/"] = "/" }
+local LITERALS = { ["true"] = true, ["false"] = false }
+
+local function fail(what, at)
+    error(string.format("Invalid JSON: %s at character %d", what, at), 0)
 end
 
--- Parse string in O(N): zero-copy fast path when no escapes (e.g. large Base64 payloads)
-local function parse_string(str, pos)
-    if string.sub(str, pos, pos) ~= '"' then
-        error("Expected '\"' at position " .. pos)
-    end
+local function next_token(text, at)
+    at = text:find("[^ \t\r\n]", at) or #text + 1
+    return at, text:sub(at, at)
+end
 
-    pos = pos + 1
-    local found, _, ch = string.find(str, '(["\\])', pos)
-    if not found then
-        error("Unterminated string")
-    end
-
-    -- Fast path: closing quote found with no escape sequences
-    if ch == '"' then
-        return string.sub(str, pos, found - 1), found + 1
-    end
-
-    local parts = {}
-    local idx = 1
-    while true do
-        if found > pos then
-            parts[idx] = string.sub(str, pos, found - 1)
-            idx = idx + 1
+local function read_unicode_escape(text, at)
+    local hex = text:match("^%x%x%x%x", at)
+    if not hex then fail("bad \\u escape", at) end
+    local code = tonumber(hex, 16)
+    at = at + 4
+    if code >= 0xD800 and code < 0xDC00 then
+        local low = text:match("^\\u([dD][c-fC-F]%x%x)", at)
+        if low then
+            return utf8.char(0x10000 + (code - 0xD800) * 0x400 + tonumber(low, 16) - 0xDC00), at + 6
         end
+    end
+    if code >= 0xD800 and code < 0xE000 then
+        code = 0xFFFD
+    end
+    return utf8.char(code), at
+end
 
-        if ch == '"' then
-            return table.concat(parts), found + 1
+local function read_string(text, at)
+    local stop = text:find('["\\]', at)
+    if stop and text:byte(stop) == 34 then
+        return text:sub(at, stop - 1), stop + 1
+    end
+    local pieces = {}
+    while stop do
+        pieces[#pieces + 1] = text:sub(at, stop - 1)
+        if text:byte(stop) == 34 then
+            return table.concat(pieces), stop + 1
         end
-
-        -- Handle backslash escape
-        pos = found + 1
-        if pos > #str then
-            error("Unexpected end of string")
-        end
-
-        local esc = string.sub(str, pos, pos)
-        local mapped = unescape_map[esc]
-        if mapped then
-            parts[idx] = mapped
-            idx = idx + 1
-            pos = pos + 1
-        elseif esc == "u" then
-            local hex = string.sub(str, pos + 1, pos + 4)
-            local cp = tonumber(hex, 16)
-            if #hex ~= 4 or not cp then
-                error("Invalid unicode escape at position " .. pos)
-            end
-            pos = pos + 5
-            -- Handle UTF-16 surrogate pair if present
-            if cp >= 0xD800 and cp <= 0xDBFF and string.sub(str, pos, pos + 1) == "\\u" then
-                local low_hex = string.sub(str, pos + 2, pos + 5)
-                local low_cp = tonumber(low_hex, 16)
-                if #low_hex == 4 and low_cp and low_cp >= 0xDC00 and low_cp <= 0xDFFF then
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low_cp - 0xDC00)
-                    pos = pos + 6
-                end
-            end
-            parts[idx] = codepoint_to_utf8(cp)
-            idx = idx + 1
+        local code = text:sub(stop + 1, stop + 1)
+        if code == "u" then
+            pieces[#pieces + 1], at = read_unicode_escape(text, stop + 2)
+        elseif ESCAPED[code] then
+            pieces[#pieces + 1], at = ESCAPED[code], stop + 2
         else
-            parts[idx] = esc
-            idx = idx + 1
-            pos = pos + 1
+            fail("unknown escape", stop)
         end
-
-        found, _, ch = string.find(str, '(["\\])', pos)
-        if not found then
-            error("Unterminated string")
-        end
+        stop = text:find('["\\]', at)
     end
+    fail("text without a closing quote", at)
 end
 
--- Parse number using single anchored pattern match
-local function parse_number(str, pos)
-    local _, end_pos = string.find(str, "^%-?%d+%.?%d*[eE]?[+-]?%d*", pos)
-    if not end_pos then
-        error("Invalid number at position " .. pos)
-    end
-    local num = tonumber(string.sub(str, pos, end_pos))
-    if not num then
-        error("Invalid number at position " .. pos)
-    end
-    return num, end_pos + 1
+local function read_number(text, at)
+    local token = text:match("^-?%d[%d.eE+-]*", at)
+    local digits = token and token:match("^-?(%d+)")
+    local rest = digits and token:sub(#token:match("^-?%d+") + 1)
+    local valid = digits and (digits == "0" or digits:sub(1, 1) ~= "0")
+        and (rest == "" or rest:match("^%.%d+$") or rest:match("^[eE][+-]?%d+$") or rest:match("^%.%d+[eE][+-]?%d+$"))
+    if not valid then fail("bad number", at) end
+    return tonumber(token), at + #token
 end
 
-local parse_value
+local read_value
 
-local function parse_array(str, pos)
-    if string.sub(str, pos, pos) ~= "[" then
-        error("Expected '[' at position " .. pos)
-    end
-
-    pos = skip_whitespace(str, pos + 1)
-    local result = {}
-
-    if pos <= #str and string.sub(str, pos, pos) == "]" then
-        return result, pos + 1
-    end
-
-    local idx = 1
+local function read_items(text, at, closer, read_item)
+    local char
+    at, char = next_token(text, at)
+    if char == closer then return at + 1 end
     while true do
-        local value
-        value, pos = parse_value(str, pos)
-        result[idx] = value
-        idx = idx + 1
-
-        pos = skip_whitespace(str, pos)
-        if pos > #str then
-            error("Unexpected end of array")
-        end
-
-        local char = string.sub(str, pos, pos)
-        if char == "]" then
-            return result, pos + 1
-        elseif char == "," then
-            pos = skip_whitespace(str, pos + 1)
-        else
-            error("Expected ',' or ']' at position " .. pos)
-        end
+        at, char = next_token(text, read_item(at))
+        if char == closer then return at + 1 end
+        if char ~= "," then fail("expected ',' or '" .. closer .. "'", at) end
+        at = at + 1
     end
 end
 
-local function parse_object(str, pos)
-    if string.sub(str, pos, pos) ~= "{" then
-        error("Expected '{' at position " .. pos)
-    end
-
-    pos = skip_whitespace(str, pos + 1)
-    local result = {}
-
-    if pos <= #str and string.sub(str, pos, pos) == "}" then
-        return result, pos + 1
-    end
-
-    while true do
-        pos = skip_whitespace(str, pos)
-        local key
-        key, pos = parse_string(str, pos)
-
-        pos = skip_whitespace(str, pos)
-        if pos > #str or string.sub(str, pos, pos) ~= ":" then
-            error("Expected ':' at position " .. pos)
-        end
-
-        local value
-        value, pos = parse_value(str, skip_whitespace(str, pos + 1))
-        result[key] = value
-
-        pos = skip_whitespace(str, pos)
-        if pos > #str then
-            error("Unexpected end of object")
-        end
-
-        local char = string.sub(str, pos, pos)
-        if char == "}" then
-            return result, pos + 1
-        elseif char == "," then
-            pos = pos + 1
-        else
-            error("Expected ',' or '}' at position " .. pos)
-        end
-    end
+local function read_list(text, at, depth)
+    local list, count = {}, 0
+    at = read_items(text, at, "]", function(item_at)
+        count = count + 1
+        local value, after = read_value(text, item_at, depth)
+        list[count] = value
+        return after
+    end)
+    return list, at
 end
 
-parse_value = function(str, pos)
-    pos = skip_whitespace(str, pos)
-    if pos > #str then
-        error("Unexpected end of input")
-    end
-
-    local char = string.sub(str, pos, pos)
-    if char == '"' then
-        return parse_string(str, pos)
-    elseif char == "{" then
-        return parse_object(str, pos)
-    elseif char == "[" then
-        return parse_array(str, pos)
-    elseif char == "t" and string.sub(str, pos, pos + 3) == "true" then
-        return true, pos + 4
-    elseif char == "f" and string.sub(str, pos, pos + 4) == "false" then
-        return false, pos + 5
-    elseif char == "n" and string.sub(str, pos, pos + 3) == "null" then
-        return nil, pos + 4
-    elseif char == "-" or string.match(char, "%d") then
-        return parse_number(str, pos)
-    else
-        error("Unexpected character '" .. char .. "' at position " .. pos)
-    end
+local function read_object(text, at, depth)
+    local object = {}
+    at = read_items(text, at, "}", function(item_at)
+        local key, char
+        item_at, char = next_token(text, item_at)
+        if char ~= '"' then fail("expected a name in quotes", item_at) end
+        key, item_at = read_string(text, item_at + 1)
+        item_at, char = next_token(text, item_at)
+        if char ~= ":" then fail("expected ':'", item_at) end
+        local value, after = read_value(text, item_at + 1, depth)
+        object[key] = value
+        return after
+    end)
+    return object, at
 end
 
-function json.decode(str)
-    if type(str) ~= "string" then
-        error("JSON decode expects a string")
+function read_value(text, at, depth)
+    local char
+    at, char = next_token(text, at)
+    if char == '"' then return read_string(text, at + 1) end
+    if char == "{" or char == "[" then
+        if depth >= MAX_DEPTH then fail("nested too deeply", at) end
+        return (char == "{" and read_object or read_list)(text, at + 1, depth + 1)
     end
+    local word = text:match("^%a+", at)
+    if word == "null" then return nil, at + 4 end
+    if LITERALS[word] ~= nil then return LITERALS[word], at + #word end
+    if char == "" then fail("unexpected end", at) end
+    return read_number(text, at)
+end
 
-    local value, pos = parse_value(str, 1)
-    pos = skip_whitespace(str, pos)
-
-    if pos <= #str then
-        error("Extra characters after JSON value")
+function json.decode(text)
+    if type(text) ~= "string" then
+        error("json.decode expects a string", 0)
     end
-
+    local value, at = read_value(text, 1, 0)
+    local char
+    at, char = next_token(text, at)
+    if char ~= "" then fail("unexpected text after the data", at) end
     return value
 end
 

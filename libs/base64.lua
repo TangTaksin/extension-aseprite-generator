@@ -1,57 +1,13 @@
--- Base64 encoding/decoding for Lua
--- Optimized for Aseprite with O(N) table buffers and byte-code lookup tables
 local base64 = {}
 
 local b64chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
--- Precompute character & byte lookup tables for O(1) encode/decode
-local b64_char_table = {}
 local b64_byte_inverse = {}
 for i = 1, #b64chars do
     local ch = b64chars:sub(i, i)
-    b64_char_table[i - 1] = ch
     b64_byte_inverse[string.byte(ch)] = i - 1
 end
 
--- Base64 encode (O(N) via table buffer)
-function base64.encode(data)
-    if not data or data == "" then
-        return ""
-    end
-
-    local is_str = type(data) == "string"
-    local len = #data
-    if len == 0 then
-        return ""
-    end
-
-    local out = {}
-    local k = 1
-    local i = 1
-
-    while i <= len do
-        local b1, b2, b3
-        if is_str then
-            b1, b2, b3 = string.byte(data, i, i + 2)
-        else
-            b1, b2, b3 = data[i], data[i + 1], data[i + 2]
-        end
-
-        local bitmap = ((b1 or 0) << 16) + ((b2 or 0) << 8) + (b3 or 0)
-
-        out[k] = b64_char_table[(bitmap >> 18) & 63]
-        out[k + 1] = b64_char_table[(bitmap >> 12) & 63]
-        out[k + 2] = (i + 1 <= len) and b64_char_table[(bitmap >> 6) & 63] or "="
-        out[k + 3] = (i + 2 <= len) and b64_char_table[bitmap & 63] or "="
-
-        k = k + 4
-        i = i + 3
-    end
-
-    return table.concat(out)
-end
-
--- Base64 decode (uses Aseprite C++ native decoder when available, O(N) Lua fallback)
 function base64.decode(data)
     if not data or data == "" then
         return ""

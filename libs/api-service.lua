@@ -1,7 +1,3 @@
--- api-service.lua
--- Manages communications with the Flask backend server
--- Supports Deep TaskSession with bidirectional cancellation across the seam
-
 local libs_dir = debug.getinfo(1, "S").source:sub(2):match("(.*)[/\\]")
 local ok, http_client = pcall(dofile, libs_dir .. "/http-client.lua")
 if not ok or not http_client then
@@ -9,19 +5,17 @@ if not ok or not http_client then
     return nil
 end
 
-local VERSION = "1.0.5"
-local DEFAULT_MODEL_ID = "stabilityai/stable-diffusion-xl-base-1.0"
-
 local api_service = {}
 
-api_service.DEFAULT_MODEL_ID = DEFAULT_MODEL_ID
-api_service.server_status = "Unknown"
+api_service.is_online = false
+api_service.is_loading_model = false
 api_service.default_model = nil
-api_service.available_models = {
-    "[SDXL] " .. DEFAULT_MODEL_ID,
-    "[SD1.5] runwayml/stable-diffusion-v1-5"
-}
+api_service.default_lora = nil
+api_service.launcher_path = nil
+api_service.available_models = {}
 api_service.available_loras = {"None"}
+api_service.model_families = {}
+api_service.lora_families = {}
 api_service.last_successful_seed = -1
 api_service.is_generating = false
 api_service.generation_cancelled = false
@@ -43,8 +37,7 @@ local QUALITY_PRESETS = {
 
 local plugin_config = {
     server_url = "http://127.0.0.1:5000",
-    name = "Aseprite Sprite Generator v" .. VERSION,
-    version = VERSION,
+    name = "Aseprite Sprite Generator",
     request_timeout = 300
 }
 
@@ -58,7 +51,10 @@ function api_service.strip_arch_tag(name)
     return (name:gsub("^%[SDXL%] ", ""):gsub("^%[SD1%.5%] ", ""))
 end
 
--- Tag-tolerant option matcher for [SDXL] / [SD1.5] prefixed entries
+function api_service.clean_name(name)
+    return (api_service.strip_arch_tag(name):gsub("%.safetensors$", ""):gsub("%.ckpt$", ""))
+end
+
 function api_service.match_option(options, target)
     if not target or not options then
         return target, false
@@ -80,19 +76,32 @@ function api_service.match_option(options, target)
     return target, false
 end
 
-local fetch_callbacks = nil
+local FAMILY_GROUPS = { NoobAI = "Illustrious" }
 
-local function apply_health_response(health_res)
-    if health_res then
-        api_service.server_status = "Online" ..
-            (health_res.current_model and (" -- " .. health_res.current_model) or "")
-        if health_res.default_model then
-            api_service.default_model = health_res.default_model
-        end
-    else
-        api_service.server_status = "Offline"
-    end
+function api_service.model_family(name)
+    return api_service.model_families[(api_service.match_option(api_service.available_models, name))]
 end
+
+function api_service.lora_family(name)
+    return api_service.lora_families[(api_service.match_option(api_service.available_loras, name))]
+end
+
+function api_service.lora_fit(lora_name, model_name)
+    local lora, model = api_service.lora_family(lora_name), api_service.model_family(model_name)
+    if not lora or not model then
+        return "maybe"
+    end
+    lora, model = FAMILY_GROUPS[lora] or lora, FAMILY_GROUPS[model] or model
+    if lora == model then
+        return "match"
+    end
+    if lora == "SD1.5" or model == "SD1.5" then
+        return "mismatch"
+    end
+    return (lora == "SDXL" or model == "SDXL") and "maybe" or "mismatch"
+end
+
+local fetch_callbacks = nil
 
 local function flush_fetch_callbacks()
     local queued = fetch_callbacks
@@ -104,36 +113,6 @@ local function flush_fetch_callbacks()
     end
 end
 
-local function fetch_legacy_endpoints()
-    local pending = 3
-    local function on_one_done()
-        pending = pending - 1
-        if pending == 0 then
-            flush_fetch_callbacks()
-        end
-    end
-
-    http_client.get(plugin_config.server_url .. "/models", function(res)
-        if res and res.models then
-            api_service.available_models = res.models
-        end
-        on_one_done()
-    end)
-
-    http_client.get(plugin_config.server_url .. "/loras", function(res)
-        if res and res.loras then
-            api_service.available_loras = res.loras
-        end
-        on_one_done()
-    end)
-
-    http_client.get(plugin_config.server_url .. "/health", function(health_res)
-        apply_health_response(health_res)
-        on_one_done()
-    end)
-end
-
--- Fetch status, models, and LoRAs in a single /bootstrap request (coalescing overlapping calls)
 function api_service.fetch_models_and_loras(callback)
     if fetch_callbacks ~= nil then
         if callback then
@@ -147,25 +126,23 @@ function api_service.fetch_models_and_loras(callback)
         fetch_callbacks[1] = callback
     end
 
-    api_service.server_status = "Connecting..."
-    app.statusBar = "Connecting to server..."
-    app.refresh()
-
     http_client.get(plugin_config.server_url .. "/bootstrap", function(res)
-        if res and res.models and res.loras then
+        api_service.is_online = type(res) == "table" and res.models ~= nil and res.loras ~= nil
+        if api_service.is_online then
             api_service.available_models = res.models
             api_service.available_loras = res.loras
-            apply_health_response(res)
-            flush_fetch_callbacks()
-        elseif res == nil then
-            api_service.server_status = "Offline"
-            flush_fetch_callbacks()
-        else
-            -- Graceful fallback for older backends without /bootstrap
-            fetch_legacy_endpoints()
+            api_service.model_families = res.model_families or {}
+            api_service.lora_families = res.lora_families or {}
+            api_service.default_model = res.default_model
+            api_service.default_lora = res.default_lora
+            api_service.launcher_path = res.launcher
+            api_service.is_loading_model = res.loading == true
         end
+        flush_fetch_callbacks()
     end)
 end
+
+api_service.launch_server = http_client.launch_server
 
 function api_service.cancel_generation()
     if not api_service.is_generating and not api_service.active_task then
@@ -175,13 +152,11 @@ function api_service.cancel_generation()
     api_service.generation_cancelled = true
     api_service.is_generating = false
 
-    -- 1. Cancel local async timer and delete temp batch files
     if api_service.active_task and api_service.active_task.cancel then
         pcall(function() api_service.active_task:cancel() end)
     end
     api_service.active_task = nil
 
-    -- 2. Propagate cancel signal across the seam to Python backend (frees GPU & releases lock)
     pcall(function()
         http_client.fire_and_forget_post(plugin_config.server_url .. "/cancel", {})
     end)
@@ -189,7 +164,7 @@ function api_service.cancel_generation()
     api_service.request_start_time = nil
 end
 
-local function build_generate_payload(settings)
+local function build_generate_payload(settings, palette)
     local preset = QUALITY_PRESETS[settings.generation_quality] or QUALITY_PRESETS["High (1024x1024)"]
     return {
         prompt = settings.prompt,
@@ -201,18 +176,24 @@ local function build_generate_payload(settings)
         steps = settings.steps,
         guidance_scale = settings.guidance_scale,
         colors = settings.colors,
+        palette = palette,
         lora_model = settings.lora_model,
         lora_strength = settings.lora_strength,
+        remove_stray_pixels = settings.remove_stray_pixels,
         remove_background = settings.remove_background,
         remove_background_threshold = settings.remove_background_threshold,
-        pixel_snapping = settings.pixel_snapping,
-        pixel_size = settings.pixel_size_override,
+        fast_cfg = settings.fast_cfg,
         seed = settings.seed ~= -1 and settings.seed or nil,
         model_name = settings.model_name
     }
 end
 
-function api_service.generate_image(settings, callback)
+function api_service.is_timed_out()
+    return api_service.request_start_time ~= nil
+        and (os.time() - api_service.request_start_time) > plugin_config.request_timeout
+end
+
+function api_service.generate_image(settings, palette, callback)
     if api_service.is_generating then
         return
     end
@@ -220,11 +201,6 @@ function api_service.generate_image(settings, callback)
     api_service.generation_cancelled = false
     api_service.request_start_time = os.time()
     local start_time = os.clock()
-
-    local function check_timeout()
-        return api_service.request_start_time
-            and (os.time() - api_service.request_start_time) > plugin_config.request_timeout
-    end
 
     local function finish_request(res, err, record_time)
         api_service.active_task = nil
@@ -238,18 +214,24 @@ function api_service.generate_image(settings, callback)
         end
     end
 
-    local request_data = build_generate_payload(settings)
-    api_service.active_task = http_client.post(plugin_config.server_url .. "/generate", request_data, function(response, err)
+    local request_data = build_generate_payload(settings, palette)
+    local task = http_client.post(plugin_config.server_url .. "/generate", request_data, function(response, err)
         if api_service.generation_cancelled then
             finish_request(nil, "Generation cancelled by user", false)
             return
         end
-        if check_timeout() then
+        if api_service.is_timed_out() then
             finish_request(nil, "Request timed out (" .. plugin_config.request_timeout .. "s)", false)
             return
         end
+        if err then
+            api_service.is_online = false
+        end
         finish_request(response, err, true)
     end)
+    if api_service.is_generating then
+        api_service.active_task = task
+    end
 end
 
 return api_service
