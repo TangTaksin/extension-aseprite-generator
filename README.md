@@ -1,109 +1,47 @@
-# Aseprite Sprite Generator — Aseprite Extension
+# Aseprite Sprite Generator: extension
 
-A pixel art sprite generation extension for [Aseprite](https://www.aseprite.org/) that connects directly to a local Stable Diffusion Python server. Generate game sprites from text prompts without sending any data to the cloud.
+The Aseprite window for [Aseprite Sprite Generator](https://github.com/TangTaksin/Aseprite-Sprite-Generator). It sends your prompt to the server on your own PC and places the result in your sprite.
 
-**Version:** 1.0.5 | **Part of:** Aseprite Sprite Generator
+<img src="panel.png" width="452" alt="The Aseprite Sprite Generator window in Aseprite">
 
----
+**To install, use the zip from the [server releases](https://github.com/TangTaksin/Aseprite-Sprite-Generator/releases).** It contains both the server and this extension. This repository is only the extension's source code.
 
-## Requirements
+Requires Windows and Aseprite 1.3 or newer.
 
-- Aseprite v1.2.10 or newer
-- **Aseprite Sprite Generator Python Server** running locally on `http://127.0.0.1:5000` (backend repo: `Aseprite-Sprite-Generator`, start it with `Start Server.bat`)
+## Use
 
----
+Open **File > Scripts > Aseprite Sprite Generator**, write a prompt and click **Generate**. If the server is not running, click **Start Server** or run `Start Server.bat`.
 
-## Installation
+### Main window
 
-1. Start the backend server and wait for **Server ready!**.
-2. Install the extension, either way:
-   - Double-click the packed `AsepriteSpriteGenerator.aseprite-extension` (built by `Pack Extension.bat` in the backend repo) and click **Install**.
-   - Or in Aseprite: **Edit > Preferences > Extensions > Add Extension** and select the `.aseprite-extension` file.
-3. Restart Aseprite.
+- **Profile**: loads saved settings. **Save** overwrites the profile and **Save As...** makes a new one
+- **Prompt / Negative**: what to draw and what to avoid
+- **Prompt Helper...**: pick a type, describe the subject and get a full prompt with the quality tags of the selected model type. **Add Quality Tags** only adds what is missing. Items are the least reliable type: a LoRA made for characters may draw someone holding the item
+- **Size** and **Colors**: size of the sprite and number of colors
+- **Use sprite palette**: use only the colors of the open sprite's palette
+- **Remove stray pixels**: remove single pixels that match none of their neighbors, keeping details such as eyes
+- **Check**: number of colors, transparent share, and whether the subject touches the edge
+- **Images**: how many images to make with one click (1, 2, 4 or 8). They are made one after another and appear as they finish. **Cancel** keeps the finished ones. The seed is in each layer name; with a fixed seed, each image adds 1 to it
+- **Remove background**: makes the background transparent
+- **Seed**: `-1` is random. **Lock seed** reuses the seed of the last image
+- **History...**: the last 50 images. **Use Settings** restores the settings and seed, **Place Image** adds the image again. An image made with **Use sprite palette** needs the same palette open to come out the same
 
-## Usage
+### Settings
 
-1. Open **File > Aseprite Sprite Generator**.
-2. Check that the status shows **Ready** (use **Refresh Status** otherwise).
-3. Enter a prompt, pick size/colors, then click **Generate**. The result is placed in a new frame or layer.
+- **Checkpoint** and **LoRA**: LoRAs marked `!` were made for another model type
+- **LoRA Strength**
+- **Quality**: size of the image before it is reduced to a sprite
+- **Steps** and **CFG Scale**
+- **Faster**: about 20% faster with a small change in the image
+- **Place In**: new frame or new layer
+- **BG Threshold**: how strictly the background is removed
 
----
+Profiles are stored in `sprite_profiles.json` and the last session in `last_settings.json`, and past images in `history`, all in the installed extension folder.
 
-## Features
+## Development
 
-### 🖊️ Prompt
-- **Positive Prompt** — text field for your generation prompt
-- **Negative Prompt** — text field to exclude unwanted elements
-- **Quick Preset** — dropdown with 4 built-in example prompts (cyberpunk girl, knight, slime, isometric house)
-
-### 🖼️ Canvas Output
-- **Sprite Size** — choose output resolution: Tiny (32×32), Small (64×64), Medium (128×128), Large (256×256)
-- **Color Depth** — set number of colors for pixel art quantization
-- **Remove Background** — toggle automatic background removal via BiRefNet
-
-### 🎲 Seed
-- **Seed Value** — enter a specific seed or `-1` for random
-- **Reset (-1)** — reset seed to random
-- **Reuse Last Seed** — reapply the seed from the previous generation
-- **Last Seed display** — shows the seed used in the last generation
-
-### ⚙️ Model Settings (Sub-dialog)
-- **Checkpoint** — select SD / SDXL model from server list
-- **Render Quality** — Fast (512×512) / High (1024×1024) / Ultra (1536×1536)
-- **LoRA Model** — select LoRA from server list
-- **LoRA Strength** — slider from 0.00 to 2.00
-- **Refresh Lists** — reload models and LoRAs from the server
-
-### 🔬 Advanced Settings (Sub-dialog)
-- **CFG Scale** — control how strictly the model follows the prompt
-- **Steps** — inference steps slider (1–100)
-- **BG Remove Threshold** — control background segmentation strictness (0.10–0.90)
-- **Enable Pixel Snapping** — align generated pixel art to grid cells
-- **Pixel Size Override** — manual pixel cell size (`0` for auto-detect)
-- **Canvas Target** — output to New Frame or New Layer
-
-### 📋 Profiles (Sub-dialog)
-- **Load Profile** — load a saved settings preset
-- **Save Current As...** — save current settings as a named profile
-- **Delete Selected** — delete a profile (Default profile is protected)
-- **Saved Presets** — stored in `sprite_profiles.json` inside the installed extension folder
-
-### 📡 Server Status
-- **Status label** — real-time server state (Connecting / Ready / Generating... / Timeout / Error)
-- **Generation Time** — displays time taken for the last generation
-- **Refresh Status** — manually re-check server connection
-- **Cancel** — cancel an in-progress generation request (with automatic timeout)
-
-### 📁 Aseprite Integration
-- Auto-places generated sprites into a **New Frame** or **New Layer**
-- Auto-creates a new sprite canvas if none is open
-- All canvas operations support **Undo** via `app.transaction`
-
----
-
-## File Structure
-
-```
-aseprite-sprite-generator/
-├── package.json             # Extension manifest (version, entry point)
-├── main.lua                 # Registers the menu command (File > Aseprite Sprite Generator)
-├── local-ui-main.lua        # Main dialog UI and status management
-└── libs/
-    ├── api-service.lua      # HTTP request handler and bootstrap client
-    ├── canvas-renderer.lua  # Atomic canvas layer/frame cel rendering
-    ├── subdialogs.lua       # Modular settings sub-dialogs (Advanced, Model, Profiles)
-    ├── http-client.lua      # Non-blocking async curl HTTP client
-    ├── json.lua             # JSON encoder / decoder
-    ├── base64.lua           # Base64 encoder / decoder for image data
-    └── settings-store.lua   # Profile normalization, save / load (sprite_profiles.json)
-```
-
----
-
-## Changelog
-
-See [CHANGELOG.md](./CHANGELOG.md)
+Clone this repository next to `Aseprite-Sprite-Generator` and run `python tools/build_release.py --sync` there. It builds the package and updates the copy installed in Aseprite.
 
 ## License
 
-MIT. See [LICENSE](./LICENSE).
+[MIT](LICENSE), copyright TangTaksin.
