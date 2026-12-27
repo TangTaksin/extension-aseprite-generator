@@ -15,6 +15,7 @@ desktop.ini
 __info.json
 sprite_profiles.json
 *_profiles.json
+last_settings.json
 
 # Compiled Lua sources
 luac.out
@@ -55,3 +56,4 @@ luac.out
 *.i*86
 *.x86_64
 *.hex
+history/
