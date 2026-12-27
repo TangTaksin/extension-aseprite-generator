@@ -11,715 +11,605 @@ local function safe_dofile(filename)
     return result
 end
 
-local json = safe_dofile("json.lua")
-local base64 = safe_dofile("base64.lua")
-local http_client = safe_dofile("http-client.lua")
+local settings_store = safe_dofile("libs/settings-store.lua")
+local api_service = safe_dofile("libs/api-service.lua")
+local canvas_renderer = safe_dofile("libs/canvas-renderer.lua")
+local subdialogs = safe_dofile("libs/subdialogs.lua")
+local history_store = safe_dofile("libs/history-store.lua")
+local prompt_helper = safe_dofile("libs/prompt-helper.lua")
 
-if not json or not base64 or not http_client then
-    app.alert("Failed to load required libraries. Please ensure all files are in the same directory.")
+if not (settings_store and api_service and canvas_renderer and subdialogs and history_store and prompt_helper) then
+    app.alert("Failed to load required libraries. Please ensure all files are inside 'libs/' folder.")
     return
 end
 
-local plugin_config = {
-    server_url = "http://127.0.0.1:5000",
-    name = "Local AI Generator v2.0",
-    version = "2.0",
-    request_timeout = 300
-}
+local current_settings = settings_store.current_settings
+local with_option = subdialogs.with_option
 
-local is_generating = false
-local generation_cancelled = false
+local LOADING_BAR_CYCLE = 36
+local SIZE_OPTIONS = { "32x32", "64x64", "128x128", "256x256" }
+local COUNT_OPTIONS = { "1", "2", "4", "8" }
+local COLOR_OPTIONS = { "8", "16", "32", "64", "128", "256" }
+local OFFLINE_MESSAGE = "The server is not running. Double-click 'Start Server.bat', then press Generate again."
+local OFFLINE_WITH_BUTTON = "The server is not running. Click Start Server, then press Generate again."
+local CONNECT_INTERVAL = 2
+local START_TIMEOUT = 180
+
 local current_dialog = nil
-local available_models = {"ponyDiffusionV6XL_v6StartWithThisOne.safetensors"}
-local available_loras = {"None"}
-local server_status = "Unknown"
-local last_generation_time = 0
-local loading_timer = nil
-local loading_dots = 0
-local last_successful_seed = -1
-local request_start_time = nil
+local timers = {}
+local loading_state = { phase = 0, started_at = 0 }
+local syncing_ui = false
+local batch = nil
 
--- =====================================
--- Dialog References
--- =====================================
-local advanced_dialog = nil
-local model_dialog = nil
-local profiles_dialog = nil
-
-local function close_all_subdialogs()
-    if advanced_dialog then
-        advanced_dialog:close();
-        advanced_dialog = nil
+local function shorten(text, max_len)
+    text = tostring(text or ""):gsub("[\r\n]+", " ")
+    if #text <= max_len then
+        return text
     end
-    if model_dialog then
-        model_dialog:close();
-        model_dialog = nil
-    end
-    if profiles_dialog then
-        profiles_dialog:close();
-        profiles_dialog = nil
-    end
+    return text:sub(1, max_len - 3) .. "..."
 end
 
-local current_settings = {
-    prompt = "shirosu00, chibi, 1girl, solo, Reze, short dark purple hair, braided side bangs, green eyes, school uniform, playful smile, looking at viewer, super deformed, oversized head, tiny body, pixel art, 16-bit sprite, bomb pin, simple blue background, <lora:shirosu0011:1>, score_8_up, score_7_up, score_anime",
-    negative_prompt = "score_6, score_5, score_4, score_3, score_2, score_1, realistic, 3d, blurry, lowres, bad anatomy, extra limbs, extra fingers, text, watermark, duplicate",
-    pixel_width = 64,
-    pixel_height = 64,
-    steps = 25,
-    guidance_scale = 7.5,
-    colors = 16,
-    seed = -1,
-    remove_background = false,
-    model_name = "stabilityai/stable-diffusion-xl-base-1.0",
-    lora_model = "None",
-    lora_strength = 0.8,
-    output_method = "New Frame",
-    generation_quality = "High (1024x1024)"
-}
+local function display_name(name, max_len)
+    local clean = api_service.clean_name(name)
+    return shorten(clean:match("([^/]+)$") or clean, max_len)
+end
 
--- =====================================
--- Profile System
--- =====================================
-local profiles_file_path = script_dir .. "/ai_profiles.json"
-local saved_profiles = {}
+local function model_summary()
+    return display_name(current_settings.model_name, 32)
+end
 
-local function deepcopy(orig)
-    local orig_type = type(orig)
-    local copy
-    if orig_type == "table" then
-        copy = {}
-        for orig_key, orig_value in pairs(orig) do
-            copy[deepcopy(orig_key)] = deepcopy(orig_value)
-        end
-    else
-        copy = orig
+local function lora_summary()
+    local name = current_settings.lora_model
+    if not name or name == "" or name == "None" then
+        return "None"
     end
-    return copy
-end
-
-local function load_profiles_from_disk()
-    local file = io.open(profiles_file_path, "r")
-    if file then
-        local content = file:read("*a")
-        file:close()
-        local success, decoded = pcall(json.decode, content)
-        if success and type(decoded) == "table" then
-            saved_profiles = decoded
-            return
-        end
+    if api_service.lora_fit(name, current_settings.model_name) == "mismatch" then
+        return string.format("! %s (for %s)", display_name(name, 18), api_service.lora_family(name))
     end
-    saved_profiles = {
-        ["Default"] = deepcopy(current_settings)
-    }
+    return string.format("%s (%.2f)", display_name(name, 24), current_settings.lora_strength)
 end
 
-local function save_profiles_to_disk()
-    local file = io.open(profiles_file_path, "w")
-    if file then
-        file:write(json.encode(saved_profiles))
-        file:close()
-    end
-end
-
-local function get_profile_names()
-    local names = {}
-    for k, _ in pairs(saved_profiles) do
-        table.insert(names, k)
-    end
-    table.sort(names)
-    return names
-end
-
--- =====================================
--- Preset Data
--- =====================================
-local preset_prompts =
-    {"pixel art, single lone character, cyberpunk girl with neon glowing hair, solo, futuristic visor, detailed sprite",
-     "pixel art, single character, brave knight in shining plate armor, standing, solo, fantasy RPG, 16-bit sprite",
-     "pixel art, one single character, cute slime monster, solo, squishy, expressive eyes, flat colors",
-     "pixel art, single character, wizard with a long white beard, solo, holding a wooden staff, magical robe",
-     "pixel art, single character, vampire lord, solo, red cape, gothic style, pale skin, 16-bit masterpiece",
-     "shirosu00, chibi, 1girl, solo, Makima, red hair, braid, yellow concentric eyes, white shirt, black tie, smug smile, looking at viewer, super deformed, oversized head, tiny body, pixel art, 16-bit sprite, floating chains, simple red background, <lora:shirosu0011:1>, score_8_up, score_7_up, score_anime",
-     "shirosu00, chibi, 1girl, solo, Reze, short dark purple hair, braided side bangs, green eyes, school uniform, playful smile, looking at viewer, super deformed, oversized head, tiny body, pixel art, 16-bit sprite, bomb pin, simple blue background, <lora:shirosu0011:1>, score_8_up, score_7_up, score_anime"}
-
-local dimension_presets = {{
-    name = "Tiny (32x32)",
-    width = 32,
-    height = 32
-}, {
-    name = "Small (64x64)",
-    width = 64,
-    height = 64
-}, {
-    name = "Medium (128x128)",
-    width = 128,
-    height = 128
-}, {
-    name = "Large (256x256)",
-    width = 256,
-    height = 256
-}, {
-    name = "Portrait (64x96)",
-    width = 64,
-    height = 96
-}, {
-    name = "Landscape (96x64)",
-    width = 96,
-    height = 64
-}}
-
-local size_options = {}
-for _, p in ipairs(dimension_presets) do
-    table.insert(size_options, p.name)
-end
-
--- =====================================
--- Utilities
--- =====================================
-local function format_time(seconds)
-    if seconds < 60 then
-        return string.format("%.1fs", seconds)
-    end
-    return string.format("%.1fm", seconds / 60)
-end
-
-local function format_seed(seed_val)
-    if not seed_val or seed_val <= 0 then
+local function format_seed(seed)
+    if not seed or seed < 0 then
         return "-1"
     end
-    return string.format("%.0f", seed_val)
+    return string.format("%.0f", seed)
 end
 
-local function set_status_bar(msg)
-    app.statusBar = tostring(msg or "")
-    app.refresh()
+local function size_text()
+    return string.format("%.0fx%.0f", current_settings.pixel_width, current_settings.pixel_height)
 end
 
--- =====================================
--- Server Communication
--- =====================================
-local function fetch_models_and_loras(callback)
-    server_status = "Connecting..."
-    set_status_bar("Connecting to server...")
-    http_client.get(plugin_config.server_url .. "/models", function(res, err)
-        if res and res.models then
-            available_models = res.models
+local function colors_text()
+    return string.format("%.0f", current_settings.colors or 16)
+end
+
+local function count_text()
+    return string.format("%.0f", current_settings.image_count or 1)
+end
+
+local function is_open(dlg)
+    return dlg ~= nil and current_dialog == dlg
+end
+
+local function set_status(dlg, text)
+    if is_open(dlg) then
+        dlg:modify{ id = "status", text = shorten(text, 44) }
+    end
+    app.statusBar = tostring(text)
+end
+
+local function set_status_if_idle(dlg, text)
+    if not api_service.is_generating then
+        set_status(dlg, text)
+    end
+end
+
+local function update_ui(callback)
+    local was_syncing = syncing_ui
+    syncing_ui = true
+    local ok, err = pcall(callback)
+    syncing_ui = was_syncing
+    if not ok then
+        error(err, 0)
+    end
+end
+
+local function update_summary(dlg)
+    if not is_open(dlg) then return end
+    dlg:modify{ id = "model_summary", text = model_summary() }
+    dlg:modify{ id = "lora_summary", text = lora_summary() }
+end
+
+local function apply_settings_to_dialog(dlg)
+    if not is_open(dlg) then return end
+    update_ui(function()
+        dlg:modify{
+            id = "profile",
+            options = settings_store.get_profile_names(),
+            option = settings_store.current_profile
+        }
+        dlg:modify{ id = "prompt", text = current_settings.prompt or "" }
+        dlg:modify{ id = "negative_prompt", text = current_settings.negative_prompt or "" }
+        dlg:modify{ id = "size", options = with_option(SIZE_OPTIONS, size_text()), option = size_text() }
+        dlg:modify{ id = "colors", options = with_option(COLOR_OPTIONS, colors_text()), option = colors_text(), enabled = not current_settings.use_sprite_palette }
+        dlg:modify{ id = "use_sprite_palette", selected = current_settings.use_sprite_palette and true or false }
+        dlg:modify{ id = "image_count", options = with_option(COUNT_OPTIONS, count_text()), option = count_text() }
+        dlg:modify{ id = "remove_bg", selected = current_settings.remove_background and true or false }
+        dlg:modify{ id = "remove_stray_pixels", selected = current_settings.remove_stray_pixels and true or false }
+        dlg:modify{ id = "seed", text = format_seed(current_settings.seed) }
+        dlg:modify{ id = "lock_seed", selected = format_seed(current_settings.seed) ~= "-1" }
+        update_summary(dlg)
+    end)
+end
+
+local function set_seed(dlg, seed)
+    current_settings.seed = seed
+    update_ui(function()
+        dlg:modify{ id = "seed", text = format_seed(seed) }
+        dlg:modify{ id = "lock_seed", selected = format_seed(seed) ~= "-1" }
+    end)
+end
+
+local function has_canvas_api(dlg)
+    return app.apiVersion ~= nil and app.apiVersion >= 22 and dlg and dlg.canvas ~= nil
+end
+
+local function loading_bar_ratio(phase)
+    local half = LOADING_BAR_CYCLE / 2
+    local step = phase % LOADING_BAR_CYCLE
+    local t = (step <= half) and (step / half) or ((LOADING_BAR_CYCLE - step) / half)
+    return t * t * (3 - 2 * t)
+end
+
+local function paint_loading_bar(ev)
+    local gc = ev.context
+    local w, h = gc.width, gc.height
+    if w <= 0 or h <= 0 then return end
+
+    gc.color = Color{ r = 48, g = 50, b = 58, a = 255 }
+    gc:fillRect(Rectangle(0, 0, w, h))
+
+    local bar_w = math.min(w, math.max(12, math.floor(w * 0.25)))
+    local bar_x = math.floor(loading_bar_ratio(loading_state.phase) * math.max(0, w - bar_w))
+    gc.color = Color{ r = 136, g = 166, b = 196, a = 255 }
+    gc:fillRect(Rectangle(bar_x, 0, bar_w, h))
+end
+
+local function render_loading_bar(dlg)
+    if has_canvas_api(dlg) then
+        if dlg.repaint then
+            pcall(function() dlg:repaint() end)
         end
-        http_client.get(plugin_config.server_url .. "/loras", function(res2, err2)
-            if res2 and res2.loras then
-                available_loras = res2.loras
-            end
-            http_client.get(plugin_config.server_url .. "/health", function(health_res, health_err)
-                if health_res then
-                    server_status = "Online" ..
-                                        (health_res.current_model and (" -- " .. health_res.current_model) or "")
-                else
-                    server_status = "Offline"
+        return
+    end
+
+    local slots, bar_len = 14, 4
+    local offset = math.floor(loading_bar_ratio(loading_state.phase) * (slots - bar_len) + 0.5)
+    dlg:modify{
+        id = "loading_bar",
+        text = string.rep("-", offset) .. string.rep("=", bar_len) .. string.rep("-", slots - bar_len - offset)
+    }
+end
+
+local function stop_timer(name)
+    local t = timers[name]
+    if t then
+        timers[name] = nil
+        t:stop()
+    end
+end
+
+local function stop_all_timers()
+    stop_timer("startup")
+    stop_timer("loading")
+    stop_timer("connection")
+end
+
+local function update_start_button(dlg, starting)
+    if is_open(dlg) then
+        dlg:modify{
+            id = "start_server",
+            visible = not api_service.is_online and settings_store.launcher_path ~= nil,
+            enabled = not starting
+        }
+    end
+end
+
+local function on_server_checked(dlg)
+    if not is_open(dlg) then return end
+    if api_service.is_online then
+        settings_store.launcher_path = api_service.launcher_path or settings_store.launcher_path
+        settings_store.apply_server_defaults(api_service.default_model, api_service.default_lora)
+    end
+    update_summary(dlg)
+    update_start_button(dlg)
+    if api_service.is_generating then return end
+    if not api_service.is_online then
+        set_status(dlg, "Server is not running")
+    elseif #api_service.available_models == 0 then
+        set_status(dlg, "No model in the models folder")
+    elseif api_service.is_loading_model then
+        set_status(dlg, "Loading model...")
+    else
+        set_status(dlg, "Ready")
+    end
+end
+
+local function watch_server(dlg, give_up_at)
+    if timers.connection then return end
+    local t
+    t = Timer {
+        interval = CONNECT_INTERVAL,
+        ontick = function()
+            stop_timer("connection")
+            if not is_open(dlg) then return end
+            api_service.fetch_models_and_loras(function()
+                if not is_open(dlg) then return end
+                local waiting_for_start = not api_service.is_online and give_up_at and os.time() < give_up_at
+                if waiting_for_start then
+                    watch_server(dlg, give_up_at)
+                    return
                 end
-                if callback then
-                    callback()
+                on_server_checked(dlg)
+                if api_service.is_online and api_service.is_loading_model then
+                    watch_server(dlg)
                 end
             end)
-        end)
-    end)
-end
-
-local function generate_image(settings, callback)
-    if is_generating then
-        return
-    end
-    is_generating = true
-    generation_cancelled = false
-    request_start_time = os.time()
-    local start_time = os.clock()
-
-    local base_width, base_height = 1024, 1024
-    if settings.generation_quality == "Fast (512x512)" then
-        base_width, base_height = 512, 512
-    elseif settings.generation_quality == "Ultra (1536x1536)" then
-        base_width, base_height = 1536, 1536
-    end
-
-    local request_data = {
-        prompt = settings.prompt,
-        negative_prompt = settings.negative_prompt,
-        width = base_width,
-        height = base_height,
-        pixel_width = settings.pixel_width,
-        pixel_height = settings.pixel_height,
-        steps = settings.steps,
-        guidance_scale = settings.guidance_scale,
-        colors = settings.colors,
-        lora_model = settings.lora_model,
-        lora_strength = settings.lora_strength,
-        remove_background = settings.remove_background,
-        seed = settings.seed ~= -1 and settings.seed or nil,
-        model_name = settings.model_name
+        end
     }
-
-    local function check_timeout()
-        if request_start_time and (os.time() - request_start_time) > plugin_config.request_timeout then
-            return true
-        end
-        return false
-    end
-
-    http_client.post(plugin_config.server_url .. "/generate", request_data, function(response, error)
-        if generation_cancelled then
-            is_generating = false
-            if callback then
-                callback(nil, "Generation cancelled by user")
-            end
-            return
-        end
-        if check_timeout() then
-            is_generating = false
-            if callback then
-                callback(nil, "Request timed out (" .. plugin_config.request_timeout .. "s)")
-            end
-            return
-        end
-        is_generating = false
-        last_generation_time = os.clock() - start_time
-        request_start_time = nil
-        if callback then
-            callback(response, error)
-        end
-    end)
+    timers.connection = t
+    t:start()
 end
 
--- =====================================
--- Aseprite Image Placement (🔥 SAFE UPGRADE)
--- =====================================
-local function prepare_image_for_generation(output_method, image_mode)
-    local cel
-    app.transaction("AI Generation Setup", function()
-        local layer = app.activeSprite:newLayer({
-            name = "AI Gen " .. os.date("%H:%M:%S"),
-            colorMode = image_mode
-        })
-        app.activeLayer = layer
-        local frame = (output_method == "New Frame") and app.activeSprite:newEmptyFrame() or app.activeFrame
-        cel = app.activeSprite:newCel(layer, frame)
-    end)
-    return cel
+local function start_server(dlg)
+    if not api_service.launch_server(settings_store.launcher_path) then
+        settings_store.launcher_path = nil
+        update_start_button(dlg)
+        app.alert(OFFLINE_MESSAGE)
+        return
+    end
+    update_start_button(dlg, true)
+    set_status(dlg, "Starting server...")
+    watch_server(dlg, os.time() + START_TIMEOUT)
 end
 
-local function place_image_in_aseprite_raw(image_data, output_method)
-    -- [SAFE] ดึงค่าขนาดจาก current_settings ป้องกัน Error ถ้า Python ไม่ได้ส่งมา
-    local target_w = current_settings.pixel_width
-    local target_h = current_settings.pixel_height
-    local image_mode = ColorMode.RGB -- Aseprite ใช้ RGB แทบจะทุกกรณีสำหรับ RGBA data
-
-    if not app.activeSprite then
-        app.command.NewFile({
-            width = target_w,
-            height = target_h,
-            colorMode = image_mode
-        })
+local function progress_text()
+    if batch and batch.total > 1 then
+        return string.format("Generating %d of %d...", batch.done + 1, batch.total)
     end
+    return "Generating..."
+end
 
-    local cel = prepare_image_for_generation(output_method, image_mode)
+local function set_idle(dlg, status_text)
+    stop_timer("loading")
+    if is_open(dlg) then
+        dlg:modify{ id = "loading_bar", visible = false }
+        dlg:modify{ id = "generate", enabled = true }
+        dlg:modify{ id = "cancel", enabled = false }
+    end
+    set_status(dlg, status_text)
+end
 
-    -- [SAFE] ดักจับการ Decode ถ้าข้อมูลพังจะไม่ทำให้ Aseprite ปิดตัวเอง
-    local decode_success, pixel_data = pcall(base64.decode, image_data.base64)
-    if not decode_success or not pixel_data then
-        app.alert("Error: Failed to decode image data from server.")
+local function finish_batch(dlg, status_text, alert_text)
+    local finished = batch
+    batch = nil
+    if finished.done > 0 and finished.done < finished.total then
+        status_text = string.format("%s (%d of %d done)", status_text, finished.done, finished.total)
+    end
+    set_idle(dlg, status_text)
+    if alert_text then
+        app.alert(alert_text)
+    end
+    if #finished.warnings > 0 then
+        app.alert("Image created, but:\n" .. table.concat(finished.warnings, "\n"))
+    end
+end
+
+local function tick_loading(dlg)
+    if not is_open(dlg) or not api_service.is_generating then
+        stop_timer("loading")
+        return
+    end
+    if api_service.is_timed_out() then
+        api_service.cancel_generation()
+        finish_batch(dlg, "Timed out", "Request timed out. Please try again.")
         return
     end
 
-    -- [SAFE] วาดภาพลง Canvas โดยครอบด้วย pcall กันเหนียวเรื่อง Data Size Mismatch
-    app.transaction("Place AI Image", function()
-        local success, err = pcall(function()
-            local im = Image(target_w, target_h, image_mode)
-            im.bytes = pixel_data
-            cel.image:drawImage(im, Point(0, 0))
-        end)
-
-        if not success then
-            print("Error placing image: " .. tostring(err))
-        end
-    end)
-
-    app.refresh()
+    loading_state.phase = loading_state.phase + 1
+    local elapsed = math.max(0, os.clock() - loading_state.started_at)
+    dlg:modify{ id = "status", text = string.format("%s %.0fs", progress_text(), elapsed) }
+    render_loading_bar(dlg)
 end
 
--- =====================================
--- Dialog Status Updater
--- =====================================
-local function update_dialog_status(dlg)
-    if not dlg then
-        return
-    end
+local function set_generating(dlg)
+    if not is_open(dlg) then return end
+    dlg:modify{ id = "generate", enabled = false }
+    dlg:modify{ id = "cancel", enabled = true }
+    dlg:modify{ id = "loading_bar", visible = true }
 
-    if is_generating then
-        dlg:modify{
-            id = "generate",
-            enabled = false
-        }
-        dlg:modify{
-            id = "cancel_btn",
-            visible = true,
-            enabled = true
-        }
+    if timers.loading then return end
+    loading_state.phase = 0
+    loading_state.started_at = os.clock()
+    set_status(dlg, progress_text())
+    render_loading_bar(dlg)
 
-        if not loading_timer then
-            loading_timer = Timer {
-                interval = 0.25,
-                ontick = function()
-                    if not is_generating then
-                        loading_timer:stop();
-                        loading_timer = nil;
-                        return
-                    end
-                    if request_start_time and (os.time() - request_start_time) > plugin_config.request_timeout then
-                        generation_cancelled = true;
-                        is_generating = false
-                        loading_timer:stop();
-                        loading_timer = nil
-                        dlg:modify{
-                            id = "server_status_label",
-                            text = "Status: Timeout"
-                        }
-                        dlg:modify{
-                            id = "generate",
-                            enabled = true,
-                            text = "Generate Image"
-                        }
-                        dlg:modify{
-                            id = "cancel_btn",
-                            visible = false
-                        }
-                        app.alert("Request timed out. Please try again.")
-                        set_status_bar("Timeout")
-                        return
-                    end
-                    loading_dots = (loading_dots + 1) % 4
-                    local dots = string.rep(".", loading_dots)
-                    dlg:modify{
-                        id = "server_status_label",
-                        text = "Status: Generating AI" .. dots
-                    }
-                    dlg:modify{
-                        id = "generate",
-                        text = "Generating" .. string.rep(" ", 3 - loading_dots) .. dots
-                    }
-                end
-            }
+    local t = Timer { interval = 0.08, ontick = function() tick_loading(dlg) end }
+    timers.loading = t
+    t:start()
+end
+
+local start_next_image
+
+local function add_warnings(warnings)
+    if type(warnings) ~= "table" then return end
+    for _, warning in ipairs(warnings) do
+        if not batch.seen_warnings[warning] then
+            batch.seen_warnings[warning] = true
+            batch.warnings[#batch.warnings + 1] = warning
         end
-        loading_timer:start()
+    end
+end
+
+local function check_text(checks, edges)
+    local parts = { string.format("%d colors", checks.colors or 0) }
+    if (checks.transparent_percent or 0) > 0 then
+        parts[#parts + 1] = string.format("%d%% clear", checks.transparent_percent)
+    end
+    if #edges > 0 then
+        parts[#parts + 1] = "edge: " .. (#edges > 2 and #edges .. " sides" or table.concat(edges, "+"))
+    end
+    if (checks.removed_pixels or 0) > 0 then
+        parts[#parts + 1] = string.format("%d fixed", checks.removed_pixels)
+    end
+    return table.concat(parts, ", ")
+end
+
+local function show_checks(dlg, checks)
+    if type(checks) ~= "table" then return end
+    local edges = type(checks.touches_edges) == "table" and checks.touches_edges or {}
+    if #edges > 0 then
+        batch.touching = batch.touching + 1
+    end
+    if not is_open(dlg) then return end
+    local text
+    if batch.total > 1 then
+        text = string.format("%d of %d touch the edge", batch.touching, batch.done)
     else
-        if loading_timer then
-            loading_timer:stop();
-            loading_timer = nil
-        end
-        dlg:modify{
-            id = "server_status_label",
-            text = "Status: " .. server_status
-        }
-        dlg:modify{
-            id = "generate",
-            enabled = true,
-            text = "Generate Image"
-        }
-        dlg:modify{
-            id = "cancel_btn",
-            visible = false,
-            enabled = false
-        }
-        if last_generation_time > 0 then
-            dlg:modify{
-                id = "generation_time_label",
-                text = "Time: " .. format_time(last_generation_time)
-            }
-        end
+        text = check_text(checks, edges)
+    end
+    dlg:modify{ id = "checks", text = shorten(text, 44) }
+end
+
+local function on_generated(dlg, res, err)
+    if err then
+        update_start_button(dlg)
+        finish_batch(dlg, "Error: " .. tostring(err), "Error: " .. tostring(err))
+        return
+    end
+    if res and res.cancelled then
+        finish_batch(dlg, "Cancelled")
+        return
+    end
+    if not res or not res.success then
+        local message = tostring(res and res.error or "Unknown error")
+        finish_batch(dlg, "Failed: " .. message, "Generation failed: " .. message)
+        return
+    end
+
+    if res.seed then
+        api_service.last_successful_seed = res.seed
+    end
+    local settings = batch.settings
+    local label = res.seed and ("seed " .. format_seed(res.seed)) or nil
+    local image = canvas_renderer.decode_image(res.image, settings.pixel_width, settings.pixel_height)
+    if not image or not canvas_renderer.place_image(image, settings.output_method, label, batch.target) then
+        finish_batch(dlg, "Could not place the image")
+        return
+    end
+    batch.done = batch.done + 1
+    add_warnings(res.warnings)
+    show_checks(dlg, res.checks)
+    if not history_store.add(image, settings, res.seed or -1) then
+        add_warnings({ "The image could not be saved in History." })
+    end
+
+    if batch.done < batch.total and is_open(dlg) then
+        start_next_image(dlg)
+        return
+    end
+
+    if batch.total > 1 then
+        finish_batch(dlg, string.format("Done: %d images in %.0fs", batch.done, os.clock() - batch.started_at))
+    else
+        finish_batch(dlg, string.format("Done in %.1fs, seed %s", api_service.last_generation_time, format_seed(res.seed)))
     end
 end
 
--- =====================================
--- Sub-dialogs
--- =====================================
-local function open_advanced_dialog()
-    if advanced_dialog then
-        advanced_dialog:close();
-        advanced_dialog = nil
+function start_next_image(dlg)
+    local settings = batch.settings
+    if batch.first_seed >= 0 then
+        settings.seed = batch.first_seed + batch.done
     end
-    local adv = Dialog("Advanced Settings");
-    advanced_dialog = adv
-    adv:separator{
-        text = "Sampling"
-    }
-    adv:slider{
-        id = "steps",
-        label = "Steps:",
-        min = 10,
-        max = 50,
-        value = current_settings.steps,
-        onchange = function()
-            current_settings.steps = adv.data.steps
-        end
-    }
-    adv:slider{
-        id = "guidance_scale",
-        label = "Guidance:",
-        min = 1,
-        max = 20,
-        value = current_settings.guidance_scale,
-        onchange = function()
-            current_settings.guidance_scale = adv.data.guidance_scale
-        end
-    }
-    adv:separator{
-        text = "Output"
-    }
-    adv:combobox{
-        id = "out",
-        label = "Place On:",
-        options = {"New Layer", "New Frame"},
-        option = current_settings.output_method,
-        onchange = function()
-            current_settings.output_method = adv.data.out
-        end
-    }
-    adv:separator{}
-    adv:button{
-        text = "Close",
-        onclick = function()
-            advanced_dialog = nil;
-            adv:close()
-        end
-    }
-    adv:show{
-        wait = false
-    }
+    api_service.generate_image(settings, batch.palette, function(res, err)
+        on_generated(dlg, res, err)
+    end)
+    if api_service.is_generating then
+        set_generating(dlg)
+    end
 end
 
-local function open_model_dialog()
-    if model_dialog then
-        model_dialog:close();
-        model_dialog = nil
-    end
-    local mdl = Dialog("Model Settings");
-    model_dialog = mdl
-    mdl:separator{
-        text = "Model"
+local function start_generation(dlg, palette)
+    local settings = settings_store.normalize_settings(current_settings)
+    batch = {
+        settings = settings,
+        palette = palette,
+        total = settings.image_count or 1,
+        done = 0,
+        touching = 0,
+        first_seed = settings.seed or -1,
+        started_at = os.clock(),
+        warnings = {},
+        seen_warnings = {},
+        target = {}
     }
-    mdl:combobox{
-        id = "model_name",
-        label = "Checkpoint:",
-        options = available_models,
-        option = current_settings.model_name,
-        onchange = function()
-            current_settings.model_name = mdl.data.model_name
-            server_status = "Ready -- " .. current_settings.model_name
-            update_dialog_status(current_dialog)
-        end
-    }
-    mdl:combobox{
-        id = "quality",
-        label = "Render Quality:",
-        options = {"Fast (512x512)", "High (1024x1024)", "Ultra (1536x1536)"},
-        option = current_settings.generation_quality,
-        onchange = function()
-            current_settings.generation_quality = mdl.data.quality
-        end
-    }
-    mdl:separator{
-        text = "LoRA"
-    }
-    mdl:combobox{
-        id = "lora",
-        label = "LoRA Model:",
-        options = available_loras,
-        option = current_settings.lora_model,
-        onchange = function()
-            current_settings.lora_model = mdl.data.lora
-        end
-    }
-    mdl:slider{
-        id = "lora_str",
-        label = "Strength:",
-        min = 0,
-        max = 200,
-        value = math.floor(current_settings.lora_strength * 100),
-        onchange = function()
-            current_settings.lora_strength = mdl.data.lora_str / 100
-            mdl:modify{
-                id = "str_val",
-                text = string.format("Value: %.2f", current_settings.lora_strength)
-            }
-        end
-    }
-    mdl:label{
-        id = "str_val",
-        text = string.format("Value: %.2f", current_settings.lora_strength)
-    }
-    mdl:separator{}
-    mdl:button{
-        text = "Close",
-        onclick = function()
-            model_dialog = nil;
-            mdl:close()
-        end
-    }
-    mdl:show{
-        wait = false
-    }
+    start_next_image(dlg)
 end
 
-local create_main_dialog
+local function handle_generate(dlg)
+    if api_service.is_generating then return end
+    current_settings.prompt = dlg.data.prompt
+    current_settings.negative_prompt = dlg.data.negative_prompt
 
-local function open_profiles_dialog()
-    if profiles_dialog then
-        profiles_dialog:close();
-        profiles_dialog = nil
+    if not current_settings.prompt or current_settings.prompt:match("^%s*$") then
+        app.alert("Prompt cannot be empty.")
+        return
     end
-    local names = get_profile_names()
-    local selected_profile = names[1] or "Default"
-    local p_dlg = Dialog("Manage Profiles");
-    profiles_dialog = p_dlg
-    p_dlg:separator{
-        text = "Load Profile"
-    }
-    p_dlg:combobox{
-        id = "profile_select",
+    local palette, palette_error
+    if current_settings.use_sprite_palette then
+        palette, palette_error = canvas_renderer.read_palette()
+        if not palette then
+            app.alert(palette_error)
+            return
+        end
+    end
+    settings_store.save_last_settings()
+
+    if api_service.is_online then
+        start_generation(dlg, palette)
+        return
+    end
+
+    dlg:modify{ id = "generate", enabled = false }
+    set_status(dlg, "Connecting to server...")
+    api_service.fetch_models_and_loras(function()
+        if not is_open(dlg) then return end
+        on_server_checked(dlg)
+        if api_service.is_online then
+            start_generation(dlg, palette)
+        else
+            set_idle(dlg, "Server is not running")
+            app.alert(settings_store.launcher_path and OFFLINE_WITH_BUTTON or OFFLINE_MESSAGE)
+        end
+    end)
+end
+
+local function handle_cancel(dlg)
+    if api_service.is_generating then
+        api_service.cancel_generation()
+        finish_batch(dlg, "Cancelled")
+    end
+end
+
+local function load_profile(dlg, name)
+    if not settings_store.load_profile(name) then return end
+    subdialogs.close_all()
+    apply_settings_to_dialog(dlg)
+    set_status(dlg, "Loaded profile: " .. name)
+end
+
+local function save_profile(dlg, name)
+    if settings_store.save_profile(name, current_settings) then
+        apply_settings_to_dialog(dlg)
+        set_status(dlg, "Saved profile: " .. name)
+        return true
+    end
+    return false
+end
+
+local function delete_profile(dlg)
+    local name = settings_store.current_profile
+    if name == "Default" then
+        app.alert("The Default profile cannot be deleted.")
+        return
+    end
+    if not subdialogs.confirm("Delete Profile", "Delete '" .. shorten(name, 30) .. "'?", "Delete") then
+        return
+    end
+    local ok, err = settings_store.delete_profile(name)
+    if not ok then
+        app.alert(err or "Could not delete profile.")
+        return
+    end
+    load_profile(dlg, "Default")
+    set_status(dlg, "Deleted profile: " .. name)
+end
+
+local function open_prompt_helper(dlg)
+    subdialogs.open_prompt_helper_dialog({
+        prompt_helper = prompt_helper,
+        current_settings = current_settings,
+        model_family = function() return api_service.model_family(current_settings.model_name) end,
+        on_status = function(text) set_status_if_idle(dlg, text) end,
+        on_apply = function(prompt, negative)
+            current_settings.prompt = prompt
+            current_settings.negative_prompt = negative
+            apply_settings_to_dialog(dlg)
+        end
+    })
+end
+
+local function open_history(dlg)
+    local function show_status(text) set_status_if_idle(dlg, text) end
+    subdialogs.open_history_dialog({
+        history_store = history_store,
+        shorten = shorten,
+        display_name = display_name,
+        format_seed = format_seed,
+        has_canvas = has_canvas_api,
+        on_status = show_status,
+        on_use = function(entry)
+            settings_store.use_settings(entry.settings)
+            current_settings.image_count = 1
+            subdialogs.close("settings")
+            apply_settings_to_dialog(dlg)
+            show_status("Settings restored from history")
+        end,
+        on_place = function(entry, image)
+            local label = "seed " .. format_seed(entry.settings.seed)
+            if canvas_renderer.place_image(image, current_settings.output_method, label) then
+                show_status("Image placed from history")
+            end
+        end
+    })
+end
+
+local function build_profile_section(dlg)
+    dlg:combobox{
+        id = "profile",
         label = "Profile:",
-        options = names,
-        option = selected_profile,
+        options = settings_store.get_profile_names(),
+        option = settings_store.current_profile,
         onchange = function()
-            selected_profile = p_dlg.data.profile_select
-        end
-    }
-    p_dlg:button{
-        text = "Load Selected",
-        onclick = function()
-            if saved_profiles[selected_profile] then
-                current_settings = deepcopy(saved_profiles[selected_profile])
-                app.alert("Loaded: " .. selected_profile)
-                profiles_dialog = nil;
-                p_dlg:close();
-                create_main_dialog()
+            if not syncing_ui then
+                load_profile(dlg, dlg.data.profile)
             end
         end
-    }
-    p_dlg:separator{
-        text = "Save / Delete"
-    }
-    p_dlg:button{
-        text = "Save Current As...",
-        onclick = function()
-            local save_dlg = Dialog("Save Profile")
-            save_dlg:entry{
-                id = "p_name",
-                label = "Name:",
-                text = selected_profile
-            }
-            save_dlg:button{
-                text = "Save",
-                onclick = function()
-                    local new_name = save_dlg.data.p_name
-                    if new_name and new_name ~= "" then
-                        saved_profiles[new_name] = deepcopy(current_settings);
-                        save_profiles_to_disk()
-                        app.alert("Saved: " .. new_name);
-                        save_dlg:close();
-                        profiles_dialog = nil;
-                        p_dlg:close()
-                        open_profiles_dialog()
-                    end
-                end
-            }
-            save_dlg:button{
-                text = "Cancel"
-            }
-            save_dlg:show()
-        end
-    }
-    p_dlg:button{
-        text = "Delete Selected",
-        onclick = function()
-            if selected_profile == "Default" then
-                app.alert("The Default profile cannot be deleted.");
-                return
-            end
-            saved_profiles[selected_profile] = nil;
-            save_profiles_to_disk()
-            app.alert("Deleted: " .. selected_profile);
-            profiles_dialog = nil;
-            p_dlg:close();
-            open_profiles_dialog()
-        end
-    }
-    p_dlg:separator{}
-    p_dlg:button{
-        text = "Close",
-        onclick = function()
-            profiles_dialog = nil;
-            p_dlg:close()
-        end
-    }
-    p_dlg:show{
-        wait = false
-    }
-end
-
--- =====================================
--- Main Dialog
--- =====================================
-function create_main_dialog()
-    close_all_subdialogs()
-    if current_dialog then
-        current_dialog:close()
-    end
-    if loading_timer then
-        loading_timer:stop();
-        loading_timer = nil
-    end
-    if is_generating then
-        is_generating = false;
-        generation_cancelled = false
-    end
-
-    local dlg = Dialog("Local AI Generator v2.0");
-    current_dialog = dlg
-    local current_size_name = "Small (64x64)"
-    for _, p in ipairs(dimension_presets) do
-        if p.width == current_settings.pixel_width and p.height == current_settings.pixel_height then
-            current_size_name = p.name;
-            break
-        end
-    end
-
-    dlg:separator{
-        text = "Server"
-    }
-    dlg:label{
-        id = "server_status_label",
-        text = "Status: " .. server_status
-    }
-    dlg:label{
-        id = "generation_time_label",
-        text = "Time: --"
     }
     dlg:button{
-        text = "Refresh Status",
+        text = "Save",
+        onclick = function() save_profile(dlg, settings_store.current_profile) end
+    }
+    dlg:button{
+        text = "Save As...",
         onclick = function()
-            fetch_models_and_loras(function()
-                update_dialog_status(dlg)
+            subdialogs.open_save_profile_dialog(settings_store.current_profile, function(name)
+                return save_profile(dlg, name)
             end)
         end
     }
+    dlg:button{ text = "Delete", onclick = function() delete_profile(dlg) end }
+end
 
-    dlg:separator{
-        text = "Prompt"
-    }
+local function build_prompt_section(dlg)
+    dlg:separator{ text = "Prompt" }
     dlg:entry{
         id = "prompt",
-        label = "Positive:",
+        label = "Prompt:",
         text = current_settings.prompt,
         onchange = function()
-            current_settings.prompt = dlg.data.prompt
+            if not syncing_ui then current_settings.prompt = dlg.data.prompt end
         end
     }
     dlg:entry{
@@ -727,212 +617,179 @@ function create_main_dialog()
         label = "Negative:",
         text = current_settings.negative_prompt,
         onchange = function()
-            current_settings.negative_prompt = dlg.data.negative_prompt
+            if not syncing_ui then current_settings.negative_prompt = dlg.data.negative_prompt end
         end
     }
-    dlg:combobox{
-        id = "preset",
-        label = "Quick Preset:",
-        options = preset_prompts,
-        onchange = function()
-            current_settings.prompt = dlg.data.preset
-            dlg:modify{
-                id = "prompt",
-                text = current_settings.prompt
-            }
-        end
-    }
+    dlg:button{ text = "Prompt Helper...", onclick = function() open_prompt_helper(dlg) end }
+end
 
-    dlg:separator{
-        text = "Canvas"
-    }
+local function build_sprite_section(dlg)
+    dlg:separator{ text = "Sprite" }
     dlg:combobox{
         id = "size",
-        label = "Sprite Size:",
-        options = size_options,
-        option = current_size_name,
+        label = "Size:",
+        options = with_option(SIZE_OPTIONS, size_text()),
+        option = size_text(),
         onchange = function()
-            for _, p in ipairs(dimension_presets) do
-                if p.name == dlg.data.size then
-                    current_settings.pixel_width = p.width;
-                    current_settings.pixel_height = p.height
-                end
+            if syncing_ui then return end
+            local w, h = tostring(dlg.data.size):match("^(%d+)x(%d+)$")
+            if w then
+                current_settings.pixel_width = tonumber(w)
+                current_settings.pixel_height = tonumber(h)
             end
         end
     }
-    dlg:number{
+    dlg:combobox{
         id = "colors",
-        label = "Color Depth:",
-        text = tostring(current_settings.colors),
+        label = "Colors:",
+        options = with_option(COLOR_OPTIONS, colors_text()),
+        option = colors_text(),
+        enabled = not current_settings.use_sprite_palette,
         onchange = function()
-            current_settings.colors = math.floor(dlg.data.colors or 16)
+            if not syncing_ui then
+                current_settings.colors = tonumber(dlg.data.colors) or current_settings.colors
+            end
+        end
+    }
+    dlg:check{
+        id = "use_sprite_palette",
+        text = "Use sprite palette",
+        selected = current_settings.use_sprite_palette and true or false,
+        onclick = function()
+            current_settings.use_sprite_palette = dlg.data.use_sprite_palette
+            dlg:modify{ id = "colors", enabled = not dlg.data.use_sprite_palette }
+        end
+    }
+    dlg:combobox{
+        id = "image_count",
+        label = "Images:",
+        options = with_option(COUNT_OPTIONS, count_text()),
+        option = count_text(),
+        onchange = function()
+            if not syncing_ui then
+                current_settings.image_count = tonumber(dlg.data.image_count) or 1
+            end
         end
     }
     dlg:check{
         id = "remove_bg",
-        text = "Remove Background",
-        selected = current_settings.remove_background,
-        onclick = function()
-            current_settings.remove_background = dlg.data.remove_bg
-        end
+        text = "Remove background",
+        selected = current_settings.remove_background and true or false,
+        onclick = function() current_settings.remove_background = dlg.data.remove_bg end
     }
-
-    dlg:separator{
-        text = "Seed"
+    dlg:check{
+        id = "remove_stray_pixels",
+        text = "Remove stray pixels",
+        selected = current_settings.remove_stray_pixels and true or false,
+        onclick = function() current_settings.remove_stray_pixels = dlg.data.remove_stray_pixels end
     }
     dlg:entry{
-        id = "seed_val",
-        label = "Seed Value:",
+        id = "seed",
+        label = "Seed:",
         text = format_seed(current_settings.seed),
         onchange = function()
-            local cleaned = dlg.data.seed_val:gsub("[^%d%-]", "")
-            if dlg.data.seed_val ~= cleaned then
-                dlg:modify{
-                    id = "seed_val",
-                    text = cleaned
-                }
-            end
-            current_settings.seed = tonumber(cleaned) or -1
+            if syncing_ui then return end
+            local digits = tostring(dlg.data.seed):match("^%s*(%d+)%s*$")
+            current_settings.seed = digits and tonumber(digits:sub(1, 15)) or -1
+            update_ui(function()
+                dlg:modify{ id = "lock_seed", selected = current_settings.seed >= 0 }
+            end)
         end
     }
-    dlg:label{
-        id = "seed_result_label",
-        text = "Last Seed: " .. format_seed(last_successful_seed)
-    }
-    dlg:button{
-        text = "Reset (-1)",
+    dlg:check{
+        id = "lock_seed",
+        text = "Lock seed (reuse last image's seed)",
+        selected = format_seed(current_settings.seed) ~= "-1",
         onclick = function()
-            dlg:modify{
-                id = "seed_val",
-                text = "-1"
-            };
-            current_settings.seed = -1
-        end
-    }
-    dlg:button{
-        text = "Reuse Last Seed",
-        onclick = function()
-            if last_successful_seed > 0 then
-                dlg:modify{
-                    id = "seed_val",
-                    text = format_seed(last_successful_seed)
-                }
-                current_settings.seed = last_successful_seed
+            if not dlg.data.lock_seed then
+                set_seed(dlg, -1)
+            elseif api_service.last_successful_seed >= 0 then
+                set_seed(dlg, api_service.last_successful_seed)
             else
-                app.alert("No previous seed found.")
+                set_seed(dlg, -1)
+                set_status(dlg, "Generate once first, or type a seed")
             end
         end
     }
+end
 
-    dlg:separator{
-        text = "Settings"
-    }
+local function build_model_section(dlg)
+    dlg:separator{ text = "Model" }
+    dlg:label{ id = "model_summary", label = "Model:", text = model_summary() }
+    dlg:label{ id = "lora_summary", label = "LoRA:", text = lora_summary() }
     dlg:button{
-        text = "Model",
-        onclick = open_model_dialog
-    }
-    dlg:button{
-        text = "Advanced",
-        onclick = open_advanced_dialog
-    }
-    dlg:button{
-        text = "Profiles",
+        text = "Settings...",
         onclick = function()
-            current_settings.prompt = dlg.data.prompt
-            current_settings.negative_prompt = dlg.data.negative_prompt
-            current_settings.colors = math.floor(dlg.data.colors or 16)
-            current_settings.remove_background = dlg.data.remove_bg
-            open_profiles_dialog()
+            subdialogs.open_settings_dialog({
+                current_settings = current_settings,
+                api_service = api_service,
+                on_change = function() update_summary(dlg) end,
+                on_status = function(text) set_status_if_idle(dlg, text) end
+            })
         end
     }
+    dlg:button{ text = "History...", onclick = function() open_history(dlg) end }
+end
 
+local function build_action_section(dlg)
     dlg:separator{}
-    dlg:button{
-        id = "generate",
-        text = "Generate Image",
-        focus = true,
-        onclick = function()
-            current_settings.prompt = dlg.data.prompt
-            current_settings.negative_prompt = dlg.data.negative_prompt
-            current_settings.remove_background = dlg.data.remove_bg
-            current_settings.colors = math.floor(dlg.data.colors or 16)
-            current_settings.seed = tonumber(dlg.data.seed_val) or -1
-            dlg:modify{
-                id = "seed_val",
-                text = format_seed(current_settings.seed)
-            }
+    dlg:label{ id = "status", text = "Connecting to server..." }
+    dlg:label{ id = "checks", label = "Check:", text = "-" }
+    if has_canvas_api(dlg) then
+        dlg:canvas{ id = "loading_bar", width = 180, height = 4, visible = false, onpaint = paint_loading_bar }
+    else
+        dlg:label{ id = "loading_bar", text = "", visible = false }
+    end
+    dlg:newrow()
+    dlg:button{ id = "start_server", text = "Start Server", visible = false, onclick = function() start_server(dlg) end }
+    dlg:newrow()
+    dlg:button{ id = "generate", text = "Generate", focus = true, onclick = function() handle_generate(dlg) end }
+    dlg:button{ id = "cancel", text = "Cancel", enabled = false, onclick = function() handle_cancel(dlg) end }
+end
 
-            if not current_settings.prompt or current_settings.prompt:match("^%s*$") then
-                app.alert("Prompt cannot be empty.");
-                return
+local function create_main_dialog()
+    local dlg
+    dlg = Dialog{
+        title = api_service.config.name,
+        onclose = function()
+            stop_all_timers()
+            subdialogs.close_all()
+            settings_store.save_last_settings()
+            if current_dialog == dlg then
+                current_dialog = nil
             end
+        end
+    }
+    current_dialog = dlg
 
-            set_status_bar("Generating...");
-            update_dialog_status(dlg)
-            generate_image(current_settings, function(res, err)
-                update_dialog_status(dlg)
-                if err then
-                    app.alert("Error: " .. tostring(err));
-                    set_status_bar("Error: " .. tostring(err))
-                elseif res and res.success then
-                    if res.seed then
-                        last_successful_seed = res.seed
-                        dlg:modify{
-                            id = "seed_result_label",
-                            text = "Last Seed: " .. format_seed(res.seed)
-                        }
-                    end
-                    place_image_in_aseprite_raw(res.image, current_settings.output_method);
-                    set_status_bar("Done")
-                else
-                    app.alert("Generation failed: " .. (res and res.error or "Unknown error"));
-                    set_status_bar("Failed")
+    build_profile_section(dlg)
+    build_prompt_section(dlg)
+    build_sprite_section(dlg)
+    build_model_section(dlg)
+    build_action_section(dlg)
+
+    dlg:show{ wait = false }
+end
+
+local function start_initial_server_sync()
+    local dlg = current_dialog
+    timers.startup = Timer {
+        interval = 0.05,
+        ontick = function()
+            stop_timer("startup")
+            if not is_open(dlg) then return end
+            api_service.fetch_models_and_loras(function()
+                on_server_checked(dlg)
+                if api_service.is_loading_model then
+                    watch_server(dlg)
                 end
             end)
         end
     }
-
-    dlg:button{
-        id = "cancel_btn",
-        text = "Cancel",
-        visible = false,
-        enabled = false,
-        onclick = function()
-            if is_generating then
-                generation_cancelled = true;
-                is_generating = false;
-                request_start_time = nil
-                if loading_timer then
-                    loading_timer:stop();
-                    loading_timer = nil
-                end
-                dlg:modify{
-                    id = "server_status_label",
-                    text = "Status: Cancelled"
-                }
-                dlg:modify{
-                    id = "generate",
-                    enabled = true,
-                    text = "Generate Image"
-                }
-                dlg:modify{
-                    id = "cancel_btn",
-                    visible = false
-                }
-                app.alert("Generation cancelled");
-                set_status_bar("Cancelled")
-            end
-        end
-    }
-
-    dlg:show{
-        wait = false
-    }
-    update_dialog_status(dlg)
+    timers.startup:start()
 end
 
--- =====================================
--- Entry Point
--- =====================================
-load_profiles_from_disk()
-fetch_models_and_loras(create_main_dialog)
+settings_store.load_profiles_from_disk()
+settings_store.load_last_settings()
+create_main_dialog()
+start_initial_server_sync()

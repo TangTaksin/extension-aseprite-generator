@@ -1,14 +1,16 @@
 {
-    "name": "local-ai-generator",
-    "displayName": "Local AI Generator", 
+    "name": "aseprite-sprite-generator",
+    "displayName": "Aseprite Sprite Generator",
     "description": "Generate pixel art using local Stable Diffusion models",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "author": {
-        "name": "RED",
-        "email": "redhere303@gmail.com"
+        "name": "Daggoot",
+        "email": "Taksinsuriya@gmail.com"
     },
     "license": "MIT",
-    "categories": ["Scripts"],
+    "categories": [
+        "Generators"
+    ],
     "contributes": {
         "scripts": [
             {

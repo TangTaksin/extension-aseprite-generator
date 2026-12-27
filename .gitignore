@@ -5,17 +5,18 @@ desktop.ini
 *.tmp
 *.bak
 
-# --- AI Tool / IDE (จากรูปที่คุณส่งมา) ---
+# --- IDE / Editor ---
 .qodo/
 .vscode/
 
 # --- Aseprite / Extension Specific ---
-# หากคุณมีการแพ็ค extension เป็นไฟล์ .zip หรือ .aseprite-extension เพื่อแจกจ่าย 
-# ไม่ควรเอาตัวที่แพ็คแล้วขึ้น Repo (ให้คนโหลดจาก Release แทน)
 *.aseprite-extension
 *.zip
+__info.json
+sprite_profiles.json
+*_profiles.json
+last_settings.json
 
-# --- รายชื่อที่คุณส่งมา (Compiled/Binary) ---
 # Compiled Lua sources
 luac.out
 
@@ -55,3 +56,4 @@ luac.out
 *.i*86
 *.x86_64
 *.hex
+history/
